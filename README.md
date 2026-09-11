@@ -239,4 +239,4 @@ python3 "${SKILL_CREATOR_DIR}/scripts/quick_validate.py" .
 
 ## 许可证
 
-MIT —— 见 [LICENSE](LICENSE)。
+Apache License 2.0 —— 见 [LICENSE](LICENSE)。
