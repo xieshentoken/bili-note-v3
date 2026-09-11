@@ -236,4 +236,4 @@ Before committing, confirm the repository contains no `test-runs/`, downloaded m
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache License 2.0 — see [LICENSE](LICENSE).
