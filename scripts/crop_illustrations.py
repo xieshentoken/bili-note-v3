@@ -9,7 +9,15 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from common import is_audio_only_job, read_json, read_jsonl, update_pipeline_state, write_json
+from common import (
+    is_audio_only_job,
+    is_subtitle_only_job,
+    is_text_only_job,
+    read_json,
+    read_jsonl,
+    update_pipeline_state,
+    write_json,
+)
 from audit_visual_evidence import validate_visual_rows
 
 
@@ -102,8 +110,10 @@ def main() -> int:
         parser.error("--padding must be between 0 and 0.1")
 
     job_dir = args.job.expanduser().resolve()
-    if is_audio_only_job(read_json(job_dir / "metadata" / "job.json")):
-        parser.error("Audio-only evidence mode does not permit illustration cropping")
+    job = read_json(job_dir / "metadata" / "job.json")
+    if is_text_only_job(job):
+        label = "Subtitle-only" if is_subtitle_only_job(job) else "Audio-only"
+        parser.error(f"{label} evidence mode does not permit illustration cropping")
     visual_path = job_dir / "visual" / "visual_results.jsonl"
     visual_rows = list(read_jsonl(visual_path)) if visual_path.exists() else []
     frame_by_id, visual_rows, visual_errors = validate_visual_rows(

@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,15 +17,27 @@ from urllib.parse import parse_qs, urlparse
 
 
 BVID_RE = re.compile(r"(?i)\b(BV[0-9A-Za-z]{10})\b")
+AVID_RE = re.compile(r"(?i)\b(av\d+)\b")
+BILIBILI_PART_ID_RE = re.compile(r"^(?P<base>BV[0-9A-Za-z]{10}|av\d+)(?:_p(?P<part>\d+))?$", re.IGNORECASE)
 YOUTUBE_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
 SRT_TIME_RE = re.compile(
-    r"(?P<start>\d{1,2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*"
-    r"(?P<end>\d{1,2}:\d{2}:\d{2}[,.]\d{3})"
+    r"(?P<start>(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*"
+    r"(?P<end>(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3})"
 )
+VTT_TIMING_TAG_RE = re.compile(r"<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>")
+SUBTITLE_TAG_RE = re.compile(
+    r"</?(?:c(?:\.[^>]*)?|v(?:\s+[^>]*)?|i|b|u|s|ruby|rt|lang(?:\s+[^>]*)?|font(?:\s+[^>]*)?)>",
+    re.IGNORECASE,
+)
+ASS_OVERRIDE_RE = re.compile(r"\{\\[^}]+\}")
 EVIDENCE_MODE_FULL = "full"
 EVIDENCE_MODE_AUDIO_ONLY = "audio_only"
-EVIDENCE_MODES = frozenset({EVIDENCE_MODE_FULL, EVIDENCE_MODE_AUDIO_ONLY})
+EVIDENCE_MODE_SUBTITLE_ONLY = "subtitle_only"
+EVIDENCE_MODES = frozenset(
+    {EVIDENCE_MODE_FULL, EVIDENCE_MODE_AUDIO_ONLY, EVIDENCE_MODE_SUBTITLE_ONLY}
+)
 AUDIO_ONLY_DISCLOSURE = "音频优先整理，未核验画面内容"
+SUBTITLE_ONLY_DISCLOSURE = "字幕快速整理，未下载媒体且未核验画面内容"
 
 # Access, source completeness, and browser handoff are deliberately separate
 # dimensions.  The legacy ``status`` field remains in job packages for
@@ -79,6 +94,14 @@ def evidence_mode(job: dict[str, Any]) -> str:
 
 def is_audio_only_job(job: dict[str, Any]) -> bool:
     return evidence_mode(job) == EVIDENCE_MODE_AUDIO_ONLY
+
+
+def is_subtitle_only_job(job: dict[str, Any]) -> bool:
+    return evidence_mode(job) == EVIDENCE_MODE_SUBTITLE_ONLY
+
+
+def is_text_only_job(job: dict[str, Any]) -> bool:
+    return evidence_mode(job) in {EVIDENCE_MODE_AUDIO_ONLY, EVIDENCE_MODE_SUBTITLE_ONLY}
 
 
 def utc_now() -> str:
@@ -305,17 +328,123 @@ def extract_bvid(value: str) -> str:
     return match.group(1)
 
 
-def validate_bilibili_source(value: str) -> tuple[str, str]:
-    bvid = extract_bvid(value)
-    if value.lower().startswith("bv"):
-        return bvid, f"https://www.bilibili.com/video/{bvid}/"
+def extract_avid(value: str) -> str:
+    match = AVID_RE.search(value)
+    if not match:
+        raise ValueError("A Bilibili av id was not found in the supplied URL or id")
+    return match.group(1).lower()
+
+
+def extract_bilibili_part(value: str) -> int | None:
     parsed = urlparse(value)
+    part_values = parse_qs(parsed.query).get("p") or []
+    for raw in part_values:
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return None
+
+
+def is_bilibili_short_url(value: str) -> bool:
+    parsed = urlparse(value.strip())
     host = (parsed.hostname or "").lower()
-    if host not in {"bilibili.com", "www.bilibili.com", "b23.tv"} and not host.endswith(
+    if host not in {"b23.tv", "www.b23.tv"}:
+        return False
+    return BVID_RE.search(value) is None and AVID_RE.search(value) is None
+
+
+def resolve_bilibili_short_url(url: str) -> str:
+    """Resolve a b23.tv short link to its canonical Bilibili video URL via yt-dlp."""
+    yt_dlp_bin = shutil.which("yt-dlp")
+    if not yt_dlp_bin:
+        raise RuntimeError("yt-dlp is required to resolve Bilibili b23.tv short URLs")
+    completed = subprocess.run(
+        [
+            yt_dlp_bin,
+            "--ignore-config",
+            "--no-cookies",
+            "--no-cookies-from-browser",
+            "--no-playlist",
+            "--skip-download",
+            "--no-warnings",
+            "--print",
+            "webpage_url",
+            url,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "yt-dlp failed").strip()[-1200:]
+        raise RuntimeError(f"Failed to resolve short URL with yt-dlp: {detail}")
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("yt-dlp did not return a resolved webpage_url for the short link")
+    return lines[0]
+
+
+def validate_bilibili_source(value: str) -> tuple[str, str]:
+    raw = value.strip()
+    bv_match = BVID_RE.search(raw)
+    av_match = AVID_RE.search(raw) if bv_match is None else None
+    if bv_match is not None:
+        source_id = bv_match.group(1)
+        if raw.lower().startswith("bv"):
+            return source_id, f"https://www.bilibili.com/video/{source_id}/"
+    elif av_match is not None:
+        source_id = av_match.group(1).lower()
+        if raw.lower().startswith("av"):
+            return source_id, f"https://www.bilibili.com/video/{source_id}/"
+    else:
+        if is_bilibili_short_url(raw):
+            raise ValueError(
+                "Bilibili short URL (b23.tv) contains no BV/av id; resolve it via resolve_video_source first"
+            )
+        raise ValueError("A Bilibili BV or av id was not found in the supplied URL or id")
+
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if host not in {"bilibili.com", "www.bilibili.com", "b23.tv", "www.b23.tv"} and not host.endswith(
         ".bilibili.com"
     ):
         raise ValueError(f"Unsupported source host: {host or '(missing)'}")
-    return bvid, value
+    return source_id, raw
+
+
+def bilibili_source_id_matches(
+    expected_id: str,
+    actual_id: str,
+    *,
+    source_url: str = "",
+    payload_aid: Any = None,
+) -> bool:
+    """Match Bilibili yt-dlp ids including multi-part `_pN` suffixes and av->BV."""
+    expected = expected_id.strip()
+    actual = actual_id.strip()
+    if not expected or not actual:
+        return False
+    if actual == expected:
+        return True
+
+    match = BILIBILI_PART_ID_RE.fullmatch(actual)
+    if not match:
+        return False
+    actual_base = match.group("base")
+    actual_part = int(match.group("part")) if match.group("part") else None
+    expected_part = extract_bilibili_part(source_url) if source_url else None
+    if expected_part is not None and actual_part is not None and actual_part != expected_part:
+        return False
+
+    if actual_base.casefold() == expected.casefold():
+        return True
+
+    # When initialized from an av number, yt-dlp returns the canonical BV id
+    # (and optionally `_pN` for multi-part videos).
+    if expected.lower().startswith("av") and BVID_RE.fullmatch(actual_base):
+        if payload_aid is not None:
+            return f"av{payload_aid}" == expected.lower()
+        return True
+    return False
 
 
 def extract_youtube_id(value: str) -> str:
@@ -327,7 +456,7 @@ def extract_youtube_id(value: str) -> str:
     host = (parsed.hostname or "").lower()
     if host in {"youtu.be", "www.youtu.be"}:
         candidate = parsed.path.strip("/").split("/", 1)[0]
-    elif host in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
+    elif host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}:
         parts = [part for part in parsed.path.split("/") if part]
         if parsed.path.rstrip("/") == "/watch":
             candidate = (parse_qs(parsed.query).get("v") or [""])[0]
@@ -351,7 +480,7 @@ def validate_youtube_source(value: str) -> tuple[str, str]:
 def validate_video_source(value: str) -> tuple[str, str, str]:
     """Return platform, stable source id, and a canonical single-video URL."""
     raw = value.strip()
-    if BVID_RE.fullmatch(raw):
+    if BVID_RE.fullmatch(raw) or AVID_RE.fullmatch(raw):
         source_id, url = validate_bilibili_source(raw)
         return "bilibili", source_id, url
     if YOUTUBE_ID_RE.fullmatch(raw):
@@ -360,7 +489,7 @@ def validate_video_source(value: str) -> tuple[str, str, str]:
 
     parsed = urlparse(raw)
     host = (parsed.hostname or "").lower()
-    if host in {"bilibili.com", "www.bilibili.com", "b23.tv"} or host.endswith(
+    if host in {"bilibili.com", "www.bilibili.com", "b23.tv", "www.b23.tv"} or host.endswith(
         ".bilibili.com"
     ):
         source_id, url = validate_bilibili_source(raw)
@@ -369,12 +498,22 @@ def validate_video_source(value: str) -> tuple[str, str, str]:
         "youtube.com",
         "www.youtube.com",
         "m.youtube.com",
+        "music.youtube.com",
         "youtu.be",
         "www.youtu.be",
     }:
         source_id, url = validate_youtube_source(raw)
         return "youtube", source_id, url
     raise ValueError(f"Unsupported source host: {host or '(missing)'}")
+
+
+def resolve_video_source(value: str) -> tuple[str, str, str]:
+    """Validate a source URL/id, resolving b23.tv short links via yt-dlp when needed."""
+    raw = value.strip()
+    if is_bilibili_short_url(raw):
+        resolved = resolve_bilibili_short_url(raw)
+        return validate_video_source(resolved)
+    return validate_video_source(raw)
 
 
 def job_source_identity(
@@ -396,8 +535,12 @@ def job_source_identity(
 
 
 def parse_timestamp(value: str) -> float:
-    hours, minutes, seconds_ms = value.replace(",", ".").split(":")
-    return int(hours) * 3600 + int(minutes) * 60 + float(seconds_ms)
+    parts = value.replace(",", ".").split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    raise ValueError(f"Invalid subtitle timestamp: {value!r}")
 
 
 def format_timestamp(seconds: float | None, separator: str = ",") -> str:
@@ -410,34 +553,307 @@ def format_timestamp(seconds: float | None, separator: str = ",") -> str:
     return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d}{separator}{millis:03d}"
 
 
-def parse_srt(text: str) -> list[Cue]:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not normalized:
-        return []
-    cues: list[Cue] = []
-    for block in re.split(r"\n\s*\n", normalized):
-        lines = [line.strip("\ufeff") for line in block.splitlines()]
+def clean_subtitle_line(line: str) -> str:
+    """Strip WebVTT/SRT inline timing and styling tags and decode HTML entities."""
+    cleaned = line.replace("\ufeff", "").replace("\u200b", "")
+    cleaned = VTT_TIMING_TAG_RE.sub("", cleaned)
+    cleaned = SUBTITLE_TAG_RE.sub("", cleaned)
+    cleaned = ASS_OVERRIDE_RE.sub("", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = cleaned.replace("\u00a0", " ")
+    return re.sub(r"[ \t]+", " ", cleaned).strip()
+
+
+def _is_vtt_non_cue_block_header(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        stripped == "WEBVTT"
+        or stripped.startswith("WEBVTT ")
+        or stripped.startswith("WEBVTT\t")
+        or stripped == "NOTE"
+        or stripped.startswith("NOTE ")
+        or stripped.startswith("NOTE\t")
+        or stripped == "STYLE"
+        or stripped == "REGION"
+    )
+
+
+def deduplicate_subtitle_cues(
+    raw_cues: list[tuple[int, float, float, list[str]]],
+    *,
+    contiguous_gap_seconds: float = 0.5,
+) -> list[Cue]:
+    """Remove YouTube-style roll-up duplicate lines across adjacent cues."""
+    emitted: list[Cue] = []
+    prev_raw_lines: list[str] = []
+    prev_raw_end: float | None = None
+    deduplicated_any = False
+
+    for raw_index, start, end, lines in raw_cues:
         if not lines:
             continue
-        time_index = next((i for i, line in enumerate(lines) if SRT_TIME_RE.search(line)), None)
-        if time_index is None:
+        contiguous = prev_raw_end is not None and start <= prev_raw_end + contiguous_gap_seconds
+        new_lines = lines
+        if contiguous and prev_raw_lines:
+            max_overlap = min(len(prev_raw_lines), len(lines))
+            overlap = 0
+            for size in range(max_overlap, 0, -1):
+                if prev_raw_lines[-size:] == lines[:size]:
+                    overlap = size
+                    break
+            if overlap:
+                new_lines = lines[overlap:]
+                deduplicated_any = True
+
+        prev_raw_lines = lines
+        prev_raw_end = end
+
+        if not new_lines:
+            deduplicated_any = True
             continue
-        match = SRT_TIME_RE.search(lines[time_index])
-        assert match is not None
-        try:
-            cue_index = int(lines[0].strip()) if time_index > 0 else len(cues) + 1
-        except ValueError:
-            cue_index = len(cues) + 1
-        cue_text = "\n".join(lines[time_index + 1 :]).strip()
-        cues.append(
-            Cue(
-                index=cue_index,
-                start=parse_timestamp(match.group("start")),
-                end=parse_timestamp(match.group("end")),
-                text=cue_text,
+
+        text = "\n".join(new_lines)
+        # Collapse progressive single-line roll-up expansions (e.g. "so" -> "so today")
+        # when timestamps overlap or are tightly adjacent after a brief partial cue.
+        if (
+            emitted
+            and len(new_lines) == 1
+            and emitted[-1].start is not None
+            and emitted[-1].end is not None
+            and start <= emitted[-1].end + 0.05
+            and text.startswith(emitted[-1].text)
+            and text != emitted[-1].text
+            and (start < emitted[-1].end or (emitted[-1].end - emitted[-1].start) <= 0.5)
+        ):
+            emitted[-1] = Cue(
+                index=emitted[-1].index,
+                start=emitted[-1].start,
+                end=max(emitted[-1].end, end),
+                text=text,
             )
+            deduplicated_any = True
+            continue
+
+        cue_index = len(emitted) + 1 if deduplicated_any else raw_index
+        emitted.append(Cue(index=cue_index, start=start, end=end, text=text))
+
+    if deduplicated_any:
+        for idx, cue in enumerate(emitted, start=1):
+            cue.index = idx
+    return emitted
+
+
+def parse_srt(text: str, *, deduplicate: bool = True) -> list[Cue]:
+    """Parse SRT or WebVTT cues, stripping inline tags and roll-up duplicates."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    if not normalized.strip():
+        return []
+
+    lines = normalized.splitlines()
+    raw_cues: list[tuple[int, float, float, list[str]]] = []
+    index = 0
+    total = len(lines)
+    current_index: int | None = None
+    current_start: float | None = None
+    current_end: float | None = None
+    current_lines: list[str] = []
+    seen_blank_since_text = True
+    in_ignored_block = False
+
+    def flush_current() -> None:
+        nonlocal current_index, current_start, current_end, current_lines
+        if current_start is not None and current_end is not None:
+            cleaned_lines = [
+                cleaned
+                for cleaned in (clean_subtitle_line(item) for item in current_lines)
+                if cleaned
+            ]
+            if cleaned_lines:
+                raw_cues.append(
+                    (
+                        current_index if current_index is not None else len(raw_cues) + 1,
+                        current_start,
+                        current_end,
+                        cleaned_lines,
+                    )
+                )
+        current_index = None
+        current_start = None
+        current_end = None
+        current_lines = []
+
+    while index < total:
+        raw_line = lines[index].strip("\ufeff")
+        stripped = raw_line.strip()
+        if not stripped:
+            # YouTube VTT often inserts a space-only line INSIDE a cue between
+            # the timestamp and caption text; only truly empty lines reset blocks.
+            if raw_line == "":
+                seen_blank_since_text = True
+                in_ignored_block = False
+            index += 1
+            continue
+
+        time_match = SRT_TIME_RE.search(stripped)
+        if time_match:
+            flush_current()
+            in_ignored_block = False
+            current_index = len(raw_cues) + 1
+            current_start = parse_timestamp(time_match.group("start"))
+            current_end = parse_timestamp(time_match.group("end"))
+            current_lines = []
+            seen_blank_since_text = False
+            index += 1
+            continue
+
+        next_is_time = index + 1 < total and bool(SRT_TIME_RE.search(lines[index + 1]))
+        if next_is_time and (stripped.isdigit() or seen_blank_since_text or current_start is None):
+            flush_current()
+            in_ignored_block = False
+            next_match = SRT_TIME_RE.search(lines[index + 1])
+            assert next_match is not None
+            try:
+                current_index = int(stripped)
+            except ValueError:
+                current_index = len(raw_cues) + 1
+            current_start = parse_timestamp(next_match.group("start"))
+            current_end = parse_timestamp(next_match.group("end"))
+            current_lines = []
+            seen_blank_since_text = False
+            index += 2
+            continue
+
+        if (seen_blank_since_text or current_start is None) and _is_vtt_non_cue_block_header(
+            stripped
+        ):
+            flush_current()
+            in_ignored_block = True
+            seen_blank_since_text = False
+            index += 1
+            continue
+
+        if in_ignored_block or current_start is None:
+            index += 1
+            continue
+
+        current_lines.append(raw_line)
+        seen_blank_since_text = False
+        index += 1
+
+    flush_current()
+    if deduplicate:
+        return deduplicate_subtitle_cues(raw_cues)
+    return [
+        Cue(index=cue_idx, start=start, end=end, text="\n".join(cue_lines))
+        for cue_idx, start, end, cue_lines in raw_cues
+    ]
+
+
+def parse_json3(text: str, *, deduplicate: bool = True) -> list[Cue]:
+    """Parse YouTube json3 timed-text subtitles into clean sequential cues."""
+    payload = json.loads(text.lstrip("\ufeff"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+        raise ValueError("Input is not a valid YouTube json3 subtitle document")
+
+    parsed_events: list[tuple[float, float | None, list[str]]] = []
+    for event in payload["events"]:
+        if not isinstance(event, dict):
+            continue
+        segs = event.get("segs")
+        if not isinstance(segs, list) or not segs:
+            continue
+        t_start_ms = event.get("tStartMs")
+        if t_start_ms is None:
+            continue
+        try:
+            base_start_ms = float(t_start_ms)
+        except (TypeError, ValueError):
+            continue
+
+        raw_parts: list[str] = []
+        first_offset_ms: float | None = None
+        last_offset_ms: float | None = None
+        for seg in segs:
+            if not isinstance(seg, dict):
+                continue
+            piece = str(seg.get("utf8") or "")
+            raw_parts.append(piece)
+            if piece.strip():
+                offset = seg.get("tOffsetMs")
+                try:
+                    offset_val = float(offset) if offset is not None else 0.0
+                except (TypeError, ValueError):
+                    offset_val = 0.0
+                if first_offset_ms is None:
+                    first_offset_ms = offset_val
+                last_offset_ms = offset_val
+
+        joined = "".join(raw_parts)
+        cue_lines = [
+            cleaned
+            for cleaned in (clean_subtitle_line(line) for line in joined.splitlines())
+            if cleaned
+        ]
+        if not cue_lines:
+            continue
+
+        start_ms = base_start_ms + (first_offset_ms or 0.0)
+        d_duration = event.get("dDurationMs")
+        end_ms: float | None = None
+        if d_duration is not None:
+            try:
+                dur_val = float(d_duration)
+                if dur_val > 0:
+                    end_ms = base_start_ms + dur_val
+            except (TypeError, ValueError):
+                end_ms = None
+        if end_ms is None and last_offset_ms is not None and last_offset_ms > (first_offset_ms or 0.0):
+            end_ms = base_start_ms + last_offset_ms + 300.0
+        parsed_events.append(
+            (start_ms / 1000.0, end_ms / 1000.0 if end_ms is not None else None, cue_lines)
         )
-    return cues
+
+    raw_cues: list[tuple[int, float, float, list[str]]] = []
+    for idx, (start, end, cue_lines) in enumerate(parsed_events):
+        next_start = parsed_events[idx + 1][0] if idx + 1 < len(parsed_events) else None
+        if end is None:
+            end = next_start if (next_start is not None and next_start > start) else start + 2.0
+        elif next_start is not None and next_start > start and end > next_start:
+            # YouTube json3 dDurationMs is visual display persistence and often
+            # overlaps the next caption event by several seconds.
+            end = next_start
+        if end <= start:
+            end = start + 0.05
+        raw_cues.append((idx + 1, round(start, 3), round(end, 3), cue_lines))
+
+    if deduplicate:
+        return deduplicate_subtitle_cues(raw_cues)
+    return [
+        Cue(index=cue_idx, start=start, end=end, text="\n".join(cue_lines))
+        for cue_idx, start, end, cue_lines in raw_cues
+    ]
+
+
+def parse_subtitles(text: str, suffix: str = "") -> tuple[list[Cue], bool, str]:
+    """Parse json3, WebVTT, SRT, or plain text transcript input.
+
+    Returns ``(cues, is_timed, detected_format)`` where ``detected_format`` is
+    one of ``"json3"``, ``"vtt"``, ``"srt"``, or ``"text"``.
+    """
+    ext = (suffix or "").lower()
+    stripped = text.lstrip("\ufeff").lstrip()
+    if ext in {".json3", ".json"} or stripped.startswith("{"):
+        try:
+            cues = parse_json3(text)
+            return cues, True, "json3"
+        except (ValueError, json.JSONDecodeError):
+            if ext == ".json3":
+                raise
+    if ext == ".vtt" or stripped.startswith("WEBVTT"):
+        return parse_srt(text), True, "vtt"
+    if ext == ".srt" or "-->" in text:
+        return parse_srt(text), True, "srt"
+    return parse_text_lines(text), False, "text"
 
 
 def parse_text_lines(text: str) -> list[Cue]:

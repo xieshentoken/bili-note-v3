@@ -20,7 +20,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from common import is_audio_only_job, read_json, update_pipeline_state, write_json
+from common import (
+    is_audio_only_job,
+    is_subtitle_only_job,
+    is_text_only_job,
+    read_json,
+    update_pipeline_state,
+    write_json,
+)
 
 
 PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
@@ -71,13 +78,16 @@ def probe_duration(video: Path) -> float:
     ]
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
     if completed.returncode != 0:
-        if not list(output.glob("frame_*.jpg")) and (
-            "Nothing was written" in completed.stderr or "received no packets" in completed.stderr
-        ):
-            return []
-        raise RuntimeError(f"ffmpeg frame extraction failed: {completed.stderr[-1600:]}")
-    payload = json.loads(completed.stdout)
-    return float(payload["format"]["duration"])
+        detail = completed.stderr[-1600:] or completed.stdout[-1600:] or "ffprobe failed"
+        raise RuntimeError(f"ffprobe duration probe failed for {video}: {detail.strip()}")
+    payload = json.loads(completed.stdout or "{}")
+    try:
+        duration = float(payload.get("format", {}).get("duration") or 0.0)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"ffprobe returned an invalid duration for {video}") from exc
+    if duration <= 0:
+        raise RuntimeError(f"ffprobe returned no usable duration for {video}")
+    return duration
 
 
 def parse_time(value: str | float | int | None) -> float | None:
@@ -159,7 +169,7 @@ def extract_frames(
             "Nothing was written" in completed.stderr or "received no packets" in completed.stderr
         ):
             return []
-        raise RuntimeError(f"ffmpeg I-frame extraction failed: {completed.stderr[-1600:]}")
+        raise RuntimeError(f"ffmpeg frame extraction failed: {completed.stderr[-1600:]}")
     offset = start_seconds or 0.0
     return [round(offset + float(match.group(1)), 3) for match in PTS_RE.finditer(completed.stderr)]
 
@@ -285,7 +295,7 @@ def batch_average_hashes(images: list[Path]) -> list[str]:
 
 
 def hamming_distance(left: str, right: str) -> int:
-    return (int(left, 16) ^ int(right, 16)).bit_count()
+    return bin(int(left, 16) ^ int(right, 16)).count("1")
 
 
 def evenly_spaced(rows: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
@@ -331,7 +341,9 @@ def deduplicate_rows(
         for row in rows
     ]
     hashes = batch_average_hashes(paths)
-    for row, value in zip(rows, hashes, strict=True):
+    if len(rows) != len(hashes):
+        raise ValueError(f"Hash count mismatch: {len(rows)} rows vs {len(hashes)} hashes")
+    for row, value in zip(rows, hashes):
         row["average_hash"] = value
 
     deduplicated: list[dict[str, Any]] = []
@@ -415,8 +427,10 @@ def main() -> int:
         parser.error("interval, max-frames, max-width, and dedupe-hamming must be non-negative/positive")
 
     job_dir = args.job.expanduser().resolve()
-    if is_audio_only_job(read_json(job_dir / "metadata" / "job.json")):
-        parser.error("Audio-only evidence mode does not permit keyframe extraction")
+    job = read_json(job_dir / "metadata" / "job.json")
+    if is_text_only_job(job):
+        label = "Subtitle-only" if is_subtitle_only_job(job) else "Audio-only"
+        parser.error(f"{label} evidence mode does not permit keyframe extraction")
     video = args.video.expanduser().resolve()
     if not video.is_file():
         parser.error(f"Video does not exist: {video}")
@@ -490,7 +504,9 @@ def main() -> int:
                 timestamps = [round(start_seconds + index * step, 3) for index in range(len(files))]
             else:
                 raise RuntimeError(f"Could not align {len(files)} {source} frames with {len(timestamps)} timestamps")
-        for image, timestamp in zip(files, timestamps, strict=True):
+        if len(files) != len(timestamps):
+            raise RuntimeError(f"Could not align {len(files)} {source} frames with {len(timestamps)} timestamps")
+        for image, timestamp in zip(files, timestamps):
             target = candidates_dir / f"{source}_t{timestamp:010.3f}.jpg"
             image.replace(target)
             rows.append(

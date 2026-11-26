@@ -11,8 +11,7 @@ from typing import Any
 from common import (
     Cue,
     format_timestamp,
-    parse_srt,
-    parse_text_lines,
+    parse_subtitles,
     read_json,
     render_srt,
     sha256_json,
@@ -22,6 +21,19 @@ from common import (
 
 
 AUTHORIZED = {"public", "authenticated", "member_authorized"}
+
+
+def resolution_key(cue_index: int, occurrence: int, observed: str, canonical: str) -> str:
+    return f"{cue_index}|{occurrence}|{observed.casefold()}|{canonical.casefold()}"
+
+
+def load_term_resolutions(job_dir: Path) -> dict[str, dict[str, Any]]:
+    path = job_dir / "terms" / "term_resolutions.json"
+    if not path.exists():
+        return {}
+    payload = read_json(path)
+    resolutions = payload.get("resolutions")
+    return resolutions if isinstance(resolutions, dict) else {}
 
 
 def alias_pattern(value: str) -> re.Pattern[str]:
@@ -38,11 +50,14 @@ def window_text(cues: list[Cue], index: int) -> str:
 
 
 def normalize_cues(
-    cues: list[Cue], terms: list[dict[str, Any]]
+    cues: list[Cue],
+    terms: list[dict[str, Any]],
+    resolutions: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[Cue], list[dict[str, Any]]]:
     normalized: list[Cue] = []
     corrections: list[dict[str, Any]] = []
     correction_number = 1
+    resolution_map = resolutions or {}
 
     for cue_position, cue in enumerate(cues):
         text = cue.text
@@ -60,54 +75,106 @@ def normalize_cues(
                 if not matches:
                     continue
                 context_hit = bool(keywords) and any(keyword in context for keyword in keywords)
-                applied = mode == "safe" or (mode == "contextual" and context_hit)
-                reason = "safe_alias" if mode == "safe" else (
+                auto_applied = mode == "safe" or (mode == "contextual" and context_hit)
+                auto_reason = "safe_alias" if mode == "safe" else (
                     "context_keyword" if context_hit else "requires_review"
                 )
-                for match in matches:
-                    corrections.append(
-                        {
-                            "id": f"T{correction_number:04d}",
-                            "cue_index": cue.index,
-                            "start": cue.start,
-                            "end": cue.end,
-                            "observed": match.group(0),
-                            "canonical": canonical,
-                            "mode": mode,
-                            "applied": applied,
-                            "reason": reason,
-                            "context_excerpt": context[:500],
-                        }
-                    )
+                spans_to_replace: list[tuple[int, int, str]] = []
+                for occurrence, match in enumerate(matches):
+                    row_id = f"T{correction_number:04d}"
+                    key = resolution_key(cue.index, occurrence, match.group(0), canonical)
+                    manual = resolution_map.get(key) or resolution_map.get(row_id)
+                    resolved = False
+                    resolution_decision: str | None = None
+                    replacement_text: str | None = None
+                    if isinstance(manual, dict) and manual.get("decision") in {"keep", "apply", "replace"}:
+                        resolved = True
+                        resolution_decision = str(manual["decision"])
+                        if resolution_decision == "keep":
+                            applied = False
+                            reason = "resolved_keep"
+                        elif resolution_decision == "replace":
+                            applied = True
+                            replacement_text = str(manual.get("value") or canonical)
+                            reason = "resolved_replace"
+                        else:
+                            applied = True
+                            replacement_text = canonical
+                            reason = "resolved_apply"
+                    else:
+                        applied = auto_applied
+                        reason = auto_reason
+                        replacement_text = canonical if applied else None
+
+                    row: dict[str, Any] = {
+                        "id": row_id,
+                        "cue_index": cue.index,
+                        "occurrence": occurrence,
+                        "start": cue.start,
+                        "end": cue.end,
+                        "observed": match.group(0),
+                        "canonical": canonical,
+                        "mode": mode,
+                        "applied": applied,
+                        "resolved": resolved,
+                        "reason": reason,
+                        "context_excerpt": context[:500],
+                    }
+                    if resolved and isinstance(manual, dict):
+                        row["resolution"] = resolution_decision
+                        if replacement_text is not None:
+                            row["replacement"] = replacement_text
+                        if manual.get("resolved_by"):
+                            row["resolved_by"] = manual["resolved_by"]
+                        if manual.get("resolved_at"):
+                            row["resolved_at"] = manual["resolved_at"]
+                        if manual.get("note"):
+                            row["resolution_note"] = manual["note"]
+                    corrections.append(row)
                     correction_number += 1
-                if applied:
-                    text = pattern.sub(canonical, text)
+                    if applied and replacement_text is not None:
+                        spans_to_replace.append((match.start(), match.end(), replacement_text))
+
+                for start_pos, end_pos, replacement_text in reversed(spans_to_replace):
+                    text = text[:start_pos] + replacement_text + text[end_pos:]
         normalized.append(Cue(cue.index, cue.start, cue.end, text))
     return normalized, corrections
 
 
 def render_ambiguities(rows: list[dict[str, Any]]) -> str:
-    pending = [row for row in rows if not row["applied"]]
+    pending = [row for row in rows if not row.get("applied") and not row.get("resolved")]
+    resolved_rows = [row for row in rows if row.get("resolved")]
     lines = ["# Terminology ambiguities", ""]
     if not pending:
         lines.append("No unresolved terminology candidates.")
-        return "\n".join(lines) + "\n"
-    lines.append("Review these candidates before composing the final note.")
-    lines.append("")
-    for row in pending:
-        timestamp = format_timestamp(row.get("start"), separator=".")
-        lines.extend(
-            [
-                f"## {row['id']} at {timestamp}",
-                "",
-                f"- Observed: `{row['observed']}`",
-                f"- Candidate: `{row['canonical']}`",
-                f"- Reason: {row['reason']}",
-                f"- Context: {row['context_excerpt']}",
-                "",
-            ]
-        )
-    return "\n".join(lines)
+    else:
+        lines.append("Review these candidates before composing the final note.")
+        lines.append("")
+        for row in pending:
+            timestamp = format_timestamp(row.get("start"), separator=".")
+            lines.extend(
+                [
+                    f"## {row['id']} at {timestamp}",
+                    "",
+                    f"- Observed: `{row['observed']}`",
+                    f"- Candidate: `{row['canonical']}`",
+                    f"- Reason: {row['reason']}",
+                    f"- Context: {row['context_excerpt']}",
+                    "",
+                ]
+            )
+    if resolved_rows:
+        lines.extend(["", "## Resolved decisions", ""])
+        for row in resolved_rows:
+            timestamp = format_timestamp(row.get("start"), separator=".")
+            decision = row.get("resolution") or row.get("reason")
+            extra = f" -> `{row['replacement']}`" if row.get("replacement") else ""
+            note = f" ({row['resolution_note']})" if row.get("resolution_note") else ""
+            lines.append(
+                f"- {row['id']} at {timestamp}: `{row['observed']}` [{decision}{extra}]"
+                f" by {row.get('resolved_by') or 'user'}{note}"
+            )
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def normalize_transcript_file(job_dir: Path, input_path: Path, kind: str) -> Path:
@@ -121,17 +188,24 @@ def normalize_transcript_file(job_dir: Path, input_path: Path, kind: str) -> Pat
         raise ValueError("The glossary changed after confirmation; confirm it again")
 
     source_text = input_path.read_text(encoding="utf-8-sig")
-    is_srt = input_path.suffix.lower() == ".srt" or "-->" in source_text
-    cues = parse_srt(source_text) if is_srt else parse_text_lines(source_text)
+    cues, is_timed, detected_format = parse_subtitles(source_text, input_path.suffix)
     if not cues:
         raise ValueError(f"No transcript cues were found in {input_path}")
-    normalized, corrections = normalize_cues(cues, glossary.get("terms", []))
+    resolutions = load_term_resolutions(job_dir)
+    normalized, corrections = normalize_cues(cues, glossary.get("terms", []), resolutions)
 
-    raw_suffix = ".srt" if is_srt else ".txt"
+    raw_suffix = {
+        "json3": ".json3",
+        "vtt": ".vtt",
+        "srt": ".srt",
+        "text": ".txt",
+    }[detected_format]
+    normalized_suffix = ".srt" if is_timed else ".txt"
     raw_path = job_dir / "transcript" / f"{kind}_raw{raw_suffix}"
-    normalized_path = job_dir / "transcript" / f"{kind}_normalized{raw_suffix}"
-    raw_path.write_text(source_text, encoding="utf-8")
-    if is_srt:
+    normalized_path = job_dir / "transcript" / f"{kind}_normalized{normalized_suffix}"
+    if input_path.resolve() != raw_path.resolve():
+        raw_path.write_text(source_text, encoding="utf-8")
+    if is_timed:
         normalized_path.write_text(render_srt(normalized), encoding="utf-8")
     else:
         normalized_path.write_text(
@@ -141,7 +215,7 @@ def normalize_transcript_file(job_dir: Path, input_path: Path, kind: str) -> Pat
     (job_dir / "review" / "term_ambiguities.md").write_text(
         render_ambiguities(corrections), encoding="utf-8"
     )
-    unresolved = sum(1 for row in corrections if not row["applied"])
+    unresolved = sum(1 for row in corrections if not row.get("applied") and not row.get("resolved"))
     update_pipeline_state(
         job_dir,
         "transcript",

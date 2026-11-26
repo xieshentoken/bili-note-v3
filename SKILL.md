@@ -16,6 +16,7 @@ Build a reproducible material package before writing the note. Treat speech, on-
 - Preserve raw transcript text. Store normalization decisions and unresolved candidates separately.
 - Send only selected keyframes to a cloud model. Never upload the full video, audio, browser state, or authentication data.
 - For an audio-only job, do not extract frames, make visual claims, or embed images. The final note must state `音频优先整理，未核验画面内容`.
+- For a subtitle-only fast job (`--evidence-mode subtitle-only`), skip media download, frame extraction, cloud vision, and image embeds. The final note must state `字幕快速整理，未下载媒体且未核验画面内容`.
 - Treat full frames as analysis evidence, not finished-note illustrations. Crop standalone charts, tables, diagrams, data visualizations, formulas, code, or essential details; never use a full page screenshot merely to make the note look illustrated.
 - Delete only registered job-owned media, only after both internal and published-note audits pass. Never delete a user-owned external source file, symlink, or unregistered path.
 - Do not call a note complete until the `ready-for-note` audit passes. State coverage and unresolved limitations in the final note.
@@ -98,6 +99,17 @@ This mode downloads only the best audio stream, keeps timestamped transcript evi
 keyframes/cloud vision/illustrations, and produces a text-only note. Do not infer that a video is
 audio-only without the user's instruction: screen demonstrations, slides, and on-screen data may
 still matter.
+
+For a fast text-only summary when usable platform subtitles already exist and no media download is desired, initialize a subtitle-only job:
+
+```bash
+python3 scripts/init_job.py "https://www.youtube.com/watch?v=XXXXXXXXXXX" \
+  --out "${BILI_NOTE_JOB_DIR}" \
+  --topic "user-provided domain context" \
+  --evidence-mode subtitle-only
+```
+
+Bilibili URLs accept BV IDs, `av` IDs, multi-part `?p=N` links, and `b23.tv` short links (resolved via `yt-dlp`). YouTube URLs also accept `music.youtube.com`. Public video downloads default to `-S res:1080` (override with `--max-height 0` for uncapped resolution).
 
 The job policy forbids danmaku, comments, live chat, and credential storage. YouTube playlists, active/upcoming live streams, and still-processing post-live streams are outside the V3 MVP; one URL creates one video job.
 
@@ -211,7 +223,7 @@ Use `terms/asr_context.json` as the ASR hotword list and initial prompt. If the 
 
 ### 5. Produce and Normalize the Transcript
 
-Prefer a usable human or platform subtitle. Run ASR only when subtitles are absent or unusable. Preserve word or cue timestamps.
+Prefer a usable human subtitle or an original-language platform automatic caption (`-orig` / source-language match; machine-translated auto-captions are rejected). For YouTube, `acquire_public.py` prefers `json3` subtitles to avoid WebVTT roll-up duplication and inline tags, and `normalize_transcript.py` parses and cleans `json3`, `vtt`, and `srt` into `subtitle_normalized.srt`. Run ASR only when usable subtitles are absent. Preserve word or cue timestamps.
 
 Normalize a subtitle or ASR result without overwriting it:
 
@@ -228,9 +240,16 @@ python3 scripts/run_asr.py "${BILI_NOTE_JOB_DIR}" \
   --language auto --chunk-seconds 30 --chunk-overlap-seconds 1.5
 ```
 
-The command extracts local mono audio, passes `terms/asr_context.json` to Qwen3-ASR's context input, writes timestamped backend evidence, preserves `asr_raw.srt`, and produces `asr_normalized.srt`. Chunks overlap slightly to reduce boundary loss; `transcript/asr_coverage.json` records failed chunks and uncovered time ranges. It reuses a backend result only when the audio SHA-256, model, glossary, context, language, and chunk settings still match.
+The command extracts local mono audio, partitions it by VAD/silence boundaries (skipping long silences and splitting active speech at pauses or low-energy troughs), passes `terms/asr_context.json` to Qwen3-ASR's context input, uses `Qwen/Qwen3-ForcedAligner-0.6B` by default for word-level timestamps grouped into punctuated sentence cues (pass `--forced-aligner none` to disable), writes timestamped backend evidence, preserves `asr_raw.srt`, and produces `asr_normalized.srt`. `transcript/asr_coverage.json` separates verified `silence`/`no_speech` chunks from genuine `failed` chunks and uncovered time ranges. It reuses a backend result only when the audio SHA-256, model, aligner, glossary, context, language, and chunk settings still match.
 
-Review `review/term_ambiguities.md`. Resolve uncertain terms by checking the audio and nearby visual evidence; do not use blind global replacement. Re-run ASR after changing the glossary because terminology changes invalidate the ASR cache.
+Review `review/term_ambiguities.md`. Resolve uncertain terms by checking the audio and nearby visual evidence; do not use blind global replacement. Record explicit per-candidate decisions without invalidating the glossary or ASR cache:
+
+```bash
+python3 scripts/manage_glossary.py resolve "${BILI_NOTE_JOB_DIR}" \
+  --id T0002 --decision keep --by user --note "ordinary English word"
+```
+
+Editing post-ASR normalization aliases (`--alias`, `--safe-alias`, `--context`) without changing canonical hotwords/descriptions reuses the cached ASR backend output automatically (pass `run_asr.py --reuse-asr` to force re-normalizing an existing ASR run without re-transcribing).
 
 ### 6. Extract Dynamic Keyframes (Full Evidence Mode Only)
 
@@ -292,7 +311,7 @@ audits transcript coverage instead of visual coverage. A passing audit requires 
 timestamped cue coverage, zero unresolved terminology candidates, zero selected frames, and zero
 illustrations.
 
-Resolve every failed gate or disclose why it cannot be resolved. Do not lower the visual coverage denominator by deleting failed frames.
+Resolve every failed gate or disclose why it cannot be resolved. Audit checks are split into two tiers: `required` gates (privacy, access, source completeness, visual provenance/bindings, and full-frame bans) must always pass; `disclosable` gates (`visual_coverage_complete`, `terminology_resolved`, `asr_coverage_audited`, `illustration_crops_succeeded`) can pass at `--stage final` as `WARN (disclosed)` when explicitly documented in the note's coverage/limitations section (use `--allow-disclosed` at pre-final stages, or `--strict` at `final` to forbid disclosed warnings). Do not lower the visual coverage denominator by deleting failed frames.
 
 ### 9. Write the Note
 

@@ -29,6 +29,9 @@ from normalize_transcript import normalize_transcript_file
 
 AUTHORIZED = {"public", "authenticated", "member_authorized"}
 DEFAULT_MODEL = "Qwen/Qwen3-ASR-0.6B"
+DEFAULT_FORCED_ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B"
+SILENCE_CHUNK_STATUSES = frozenset({"silence", "no_speech", "empty"})
+ACCOUNTED_CHUNK_STATUSES = frozenset({"complete", "silence", "no_speech", "empty"})
 
 
 def qwen_python_candidates(explicit: str | None = None) -> list[Path]:
@@ -176,41 +179,100 @@ def probe_audio_duration(audio: Path) -> float:
     return float(payload.get("format", {}).get("duration") or 0.0)
 
 
-def build_coverage_report(
-    cues: list[Cue], duration: float, chunk_results: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
-    """Record transcript coverage and explicit gaps instead of hiding failures."""
-    ranges = sorted(
-        (max(0.0, float(cue.start or 0.0)), min(duration, float(cue.end or 0.0)))
-        for cue in cues
-        if cue.start is not None and cue.end is not None and cue.end > cue.start
-    )
+def _merge_ranges(ranges: list[tuple[float, float]], epsilon: float = 0.05) -> list[list[float]]:
     merged: list[list[float]] = []
-    for start, end in ranges:
-        if not merged or start > merged[-1][1] + 0.05:
+    for start, end in sorted(ranges):
+        if end <= start:
+            continue
+        if not merged or start > merged[-1][1] + epsilon:
             merged.append([start, end])
         else:
             merged[-1][1] = max(merged[-1][1], end)
+    return merged
+
+
+def _chunk_span(item: dict[str, Any], duration: float) -> tuple[float, float] | None:
+    start = item.get("start")
+    end = item.get("end")
+    if start is None or end is None:
+        return None
+    try:
+        s = max(0.0, float(start))
+        e = min(duration, float(end)) if duration > 0 else float(end)
+    except (TypeError, ValueError):
+        return None
+    if e <= s:
+        return None
+    return (s, e)
+
+
+def build_coverage_report(
+    cues: list[Cue], duration: float, chunk_results: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Record ASR coverage, separating verified silence/no-speech from failures."""
+    chunks = chunk_results or []
+    speech_ranges = [
+        (max(0.0, float(cue.start or 0.0)), min(duration, float(cue.end or 0.0)))
+        for cue in cues
+        if cue.start is not None and cue.end is not None and cue.end > cue.start
+    ]
+    merged_speech = _merge_ranges(speech_ranges)
+
+    silence_tuples: list[tuple[float, float]] = []
+    silence_ranges: list[dict[str, Any]] = []
+    completed_chunk_tuples: list[tuple[float, float]] = []
+    for item in chunks:
+        status = item.get("status")
+        span = _chunk_span(item, duration)
+        if span is None:
+            continue
+        if status in SILENCE_CHUNK_STATUSES:
+            silence_tuples.append(span)
+            entry: dict[str, Any] = {
+                "start": round(span[0], 3),
+                "end": round(span[1], 3),
+                "status": str(status),
+            }
+            if item.get("reason"):
+                entry["reason"] = str(item["reason"])
+            silence_ranges.append(entry)
+        elif status == "complete":
+            completed_chunk_tuples.append(span)
+
+    merged_silence = _merge_ranges(silence_tuples)
+    # Time covered by either transcribed cues, completed chunks (including natural
+    # inter-sentence pauses between forced-aligned cues), or verified silence/no-speech
+    # chunks is accounted for; only failed/unprocessed spans remain in gap_ranges.
+    accounted_merged = _merge_ranges(speech_ranges + silence_tuples + completed_chunk_tuples)
+
     gaps: list[dict[str, float]] = []
     cursor = 0.0
-    for start, end in merged:
+    for start, end in accounted_merged:
         if start > cursor + 0.05:
             gaps.append({"start": round(cursor, 3), "end": round(start, 3)})
         cursor = max(cursor, end)
     if duration > cursor + 0.05:
         gaps.append({"start": round(cursor, 3), "end": round(duration, 3)})
-    covered = sum(end - start for start, end in merged)
+
+    covered = sum(end - start for start, end in accounted_merged)
+    speech_seconds = sum(end - start for start, end in merged_speech)
+    silence_seconds = sum(end - start for start, end in merged_silence)
+    silence_chunk_count = sum(1 for item in chunks if item.get("status") in SILENCE_CHUNK_STATUSES)
+    failed_chunk_count = sum(1 for item in chunks if item.get("status") not in ACCOUNTED_CHUNK_STATUSES)
+
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "duration_seconds": round(duration, 3),
         "transcript_segments": len(cues),
         "covered_seconds": round(covered, 3),
+        "speech_seconds": round(speech_seconds, 3),
+        "silence_seconds": round(silence_seconds, 3),
         "coverage_ratio": round(covered / duration, 4) if duration else 0.0,
         "gap_ranges": gaps,
-        "chunk_results": chunk_results or [],
-        "failed_chunk_count": sum(
-            1 for item in (chunk_results or []) if item.get("status") != "complete"
-        ),
+        "silence_ranges": silence_ranges,
+        "silence_chunk_count": silence_chunk_count,
+        "chunk_results": chunks,
+        "failed_chunk_count": failed_chunk_count,
     }
 
 
@@ -226,6 +288,13 @@ def run_qwen(
     dtype: str,
     chunk_seconds: float,
     chunk_overlap_seconds: float,
+    *,
+    forced_aligner: str = DEFAULT_FORCED_ALIGNER,
+    require_forced_aligner: bool = False,
+    silence_threshold_db: float = -40.0,
+    min_silence_seconds: float = 1.5,
+    max_cue_seconds: float = 10.0,
+    fixed_chunking: bool = False,
 ) -> None:
     command = [
         str(python),
@@ -238,6 +307,8 @@ def run_qwen(
         str(context_file),
         "--model",
         model,
+        "--forced-aligner",
+        forced_aligner,
         "--language",
         language,
         "--device-map",
@@ -248,7 +319,17 @@ def run_qwen(
         str(chunk_seconds),
         "--chunk-overlap-seconds",
         str(chunk_overlap_seconds),
+        "--silence-threshold-db",
+        str(silence_threshold_db),
+        "--min-silence-seconds",
+        str(min_silence_seconds),
+        "--max-cue-seconds",
+        str(max_cue_seconds),
     ]
+    if require_forced_aligner:
+        command.append("--require-forced-aligner")
+    if fixed_chunking:
+        command.append("--fixed-chunking")
     result = subprocess.run(command, check=False, capture_output=True, text=True)
     if result.returncode != 0:
         detail = result.stderr[-2400:] or result.stdout[-2400:]
@@ -263,6 +344,16 @@ def main() -> int:
     parser.add_argument("--qwen-python")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
+        "--forced-aligner",
+        default=DEFAULT_FORCED_ALIGNER,
+        help="Qwen3 ForcedAligner model id for word-level timestamps, or 'none' to disable",
+    )
+    parser.add_argument(
+        "--require-forced-aligner",
+        action="store_true",
+        help="Fail instead of falling back if the forced aligner cannot load",
+    )
+    parser.add_argument(
         "--language",
         default="auto",
         help="Language name/code, or auto to let Qwen3-ASR identify the language",
@@ -271,6 +362,19 @@ def main() -> int:
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--chunk-seconds", type=float, default=30.0)
     parser.add_argument("--chunk-overlap-seconds", type=float, default=1.5)
+    parser.add_argument("--silence-threshold-db", type=float, default=-40.0)
+    parser.add_argument("--min-silence-seconds", type=float, default=1.5)
+    parser.add_argument("--max-cue-seconds", type=float, default=10.0)
+    parser.add_argument(
+        "--fixed-chunking",
+        action="store_true",
+        help="Disable VAD/silence chunking and use legacy fixed-interval chunks",
+    )
+    parser.add_argument(
+        "--reuse-asr",
+        action="store_true",
+        help="Reuse existing asr_backend_raw.json for the same audio and only re-run post-ASR normalization",
+    )
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
@@ -291,10 +395,6 @@ def main() -> int:
     prompt_path = job_dir / "transcript" / "asr_prompt.txt"
     prompt_path.write_text(prompt + "\n", encoding="utf-8")
 
-    qwen_python = find_qwen_python(args.qwen_python)
-    if qwen_python is None:
-        parser.error("No usable Qwen3-ASR environment was found; run scripts/setup_asr.py")
-
     try:
         media = resolve_media(job_dir, args.media)
         audio = job_dir / "transcript" / "asr_audio.wav"
@@ -309,23 +409,43 @@ def main() -> int:
         run_metadata_path = job_dir / "transcript" / "asr_run.json"
         prior = read_json(run_metadata_path) if run_metadata_path.exists() else {}
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        audio_sha = sha256_file(audio)
+        audio_size = audio.stat().st_size
+        # Key the ASR inference cache only on inputs actually sent to Qwen3-ASR
+        # (audio, model/aligner/chunk settings, and rendered prompt_sha256).
+        # Post-ASR alias/context edits do not alter the ASR prompt and therefore
+        # reuse cached inference and only re-run deterministic normalization.
         cache_key = {
             "backend": "qwen3-asr",
             "model": args.model,
+            "forced_aligner": args.forced_aligner,
+            "chunking": "fixed" if args.fixed_chunking else "vad_silence",
             "language": args.language,
             "chunk_seconds": args.chunk_seconds,
             "chunk_overlap_seconds": args.chunk_overlap_seconds,
+            "silence_threshold_db": args.silence_threshold_db,
+            "min_silence_seconds": args.min_silence_seconds,
+            "max_cue_seconds": args.max_cue_seconds,
             "prompt_sha256": prompt_sha,
-            "glossary_hash": glossary_hash,
-            "audio_sha256": sha256_file(audio),
-            "audio_size": audio.stat().st_size,
+            "audio_sha256": audio_sha,
+            "audio_size": audio_size,
         }
+        prior_key = prior.get("cache_key") if isinstance(prior.get("cache_key"), dict) else {}
+        same_audio_cache = (
+            backend_output.exists()
+            and prior_key.get("audio_sha256") == audio_sha
+            and prior_key.get("audio_size") == audio_size
+        )
         cache_valid = (
             not args.force
             and backend_output.exists()
-            and prior.get("cache_key") == cache_key
+            and (prior_key == cache_key or (args.reuse_asr and same_audio_cache))
         )
+        qwen_python: Path | None = None
         if not cache_valid:
+            qwen_python = find_qwen_python(args.qwen_python)
+            if qwen_python is None:
+                parser.error("No usable Qwen3-ASR environment was found; run scripts/setup_asr.py")
             run_qwen(
                 qwen_python,
                 Path(__file__).resolve().parents[1],
@@ -338,6 +458,12 @@ def main() -> int:
                 args.dtype,
                 args.chunk_seconds,
                 args.chunk_overlap_seconds,
+                forced_aligner=args.forced_aligner,
+                require_forced_aligner=args.require_forced_aligner,
+                silence_threshold_db=args.silence_threshold_db,
+                min_silence_seconds=args.min_silence_seconds,
+                max_cue_seconds=args.max_cue_seconds,
+                fixed_chunking=args.fixed_chunking,
             )
         payload = json.loads(backend_output.read_text(encoding="utf-8"))
         cues = segments_to_cues(payload)
@@ -353,9 +479,12 @@ def main() -> int:
         write_json(
             run_metadata_path,
             {
-                "cache_key": cache_key,
-                "backend_python": str(qwen_python),
+                "cache_key": prior_key if (args.reuse_asr and cache_valid and prior_key) else cache_key,
+                "glossary_hash": glossary_hash,
+                "backend_python": str(qwen_python) if qwen_python else prior.get("backend_python"),
                 "media": str(media),
+                "forced_aligner_active": bool(payload.get("forced_aligner_active")),
+                "chunking": payload.get("chunking", "vad_silence"),
                 "generated_srt": str(generated.relative_to(job_dir)),
                 "normalized_srt": str(normalized.relative_to(job_dir)),
                 "coverage": str((job_dir / "transcript" / "asr_coverage.json").relative_to(job_dir)),
@@ -368,6 +497,7 @@ def main() -> int:
             "asr",
             status,
             f"{len(cues)} timestamped cues; coverage={coverage['coverage_ratio']:.1%}; "
+            f"silence_chunks={coverage['silence_chunk_count']}; "
             f"failed_chunks={coverage['failed_chunk_count']}",
         )
     except (FileNotFoundError, RuntimeError, ValueError, json.JSONDecodeError) as exc:

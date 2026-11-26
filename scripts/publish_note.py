@@ -14,7 +14,10 @@ from typing import Any
 from audit_published_note import audit_published
 from cleanup_job import cleanup_managed_media
 from common import (
+    evidence_mode,
     is_audio_only_job,
+    is_subtitle_only_job,
+    is_text_only_job,
     job_source_identity,
     read_json,
     sha256_file,
@@ -52,11 +55,22 @@ def local_image_matches(note_text: str) -> list[re.Match[str]]:
 
 def yaml_frontmatter(job: dict[str, Any], metadata: dict[str, Any]) -> str:
     source = job.get("source", {})
+    mode = evidence_mode(job)
     audio_only = is_audio_only_job(job)
+    subtitle_only = is_subtitle_only_job(job)
     platform_name, source_id = job_source_identity(job, metadata)
     creator = metadata.get("channel") or metadata.get("uploader")
+    if subtitle_only:
+        note_type = f"{platform_name}-subtitle-note"
+        mode_tag = "subtitle-note"
+    elif audio_only:
+        note_type = f"{platform_name}-audio-note"
+        mode_tag = "audio-note"
+    else:
+        note_type = f"{platform_name}-video-note"
+        mode_tag = "video-note"
     values = {
-        "type": f"{platform_name}-audio-note" if audio_only else f"{platform_name}-video-note",
+        "type": note_type,
         "platform": platform_name,
         "source": source.get("url"),
         "video_id": source_id,
@@ -66,14 +80,14 @@ def yaml_frontmatter(job: dict[str, Any], metadata: dict[str, Any]) -> str:
         "channel": creator if platform_name == "youtube" else None,
         "published": display_date(str(metadata.get("upload_date") or "")),
         "created": utc_now(),
-        "evidence_mode": "audio_only" if audio_only else "full",
+        "evidence_mode": mode,
     }
     lines = ["---"]
     for key, value in values.items():
         if value:
             lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
     platform_tag = "Bilibili" if platform_name == "bilibili" else "YouTube"
-    lines.extend(["tags:", f"  - {platform_tag}", "  - audio-note" if audio_only else "  - video-note", "---", ""])
+    lines.extend(["tags:", f"  - {platform_tag}", f"  - {mode_tag}", "---", ""])
     return "\n".join(lines)
 
 
@@ -104,7 +118,7 @@ def main() -> int:
     final_audit = read_json(job_dir / "metadata" / "audit_final.json")
     if final_audit.get("passed") is not True:
         parser.error("Run a passing final note audit before publication")
-    if not is_audio_only_job(job):
+    if not is_text_only_job(job):
         visual_audit_path = job_dir / "metadata" / "audit_visual.json"
         visual_audit = read_json(visual_audit_path) if visual_audit_path.exists() else {}
         visual_check_passed = any(

@@ -7,10 +7,13 @@ import argparse
 from pathlib import Path
 
 from common import (
+    BVID_RE,
     EVIDENCE_MODE_AUDIO_ONLY,
     EVIDENCE_MODE_FULL,
+    EVIDENCE_MODE_SUBTITLE_ONLY,
+    extract_bilibili_part,
+    resolve_video_source,
     utc_now,
-    validate_video_source,
     write_json,
 )
 
@@ -39,9 +42,12 @@ def main() -> int:
     parser.add_argument("--title", default="", help="Known video title")
     parser.add_argument(
         "--evidence-mode",
-        choices=("full", "audio-only"),
+        choices=("full", "audio-only", "subtitle-only"),
         default="full",
-        help="Use audio-only evidence for conversational videos; skips frame extraction and vision analysis",
+        help=(
+            "full=video+frames+transcript; audio-only=audio+transcript without frames; "
+            "subtitle-only=fast mode using platform subtitles without downloading media"
+        ),
     )
     parser.add_argument(
         "--cloud-vision",
@@ -57,9 +63,19 @@ def main() -> int:
     args = parser.parse_args()
 
     audio_only = args.evidence_mode == "audio-only"
-    selected_evidence_mode = EVIDENCE_MODE_AUDIO_ONLY if audio_only else EVIDENCE_MODE_FULL
+    subtitle_only = args.evidence_mode == "subtitle-only"
+    text_only = audio_only or subtitle_only
+    if subtitle_only:
+        selected_evidence_mode = EVIDENCE_MODE_SUBTITLE_ONLY
+    elif audio_only:
+        selected_evidence_mode = EVIDENCE_MODE_AUDIO_ONLY
+    else:
+        selected_evidence_mode = EVIDENCE_MODE_FULL
 
-    platform_name, source_id, canonical_url = validate_video_source(args.source)
+    try:
+        platform_name, source_id, canonical_url = resolve_video_source(args.source)
+    except (ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
     job_dir = args.out.expanduser().resolve()
     if job_dir.exists() and any(job_dir.iterdir()):
         parser.error(f"Refusing to initialize a non-empty directory: {job_dir}")
@@ -67,6 +83,11 @@ def main() -> int:
         (job_dir / relative).mkdir(parents=True, exist_ok=True)
 
     created_at = utc_now()
+    skip_detail = (
+        "Subtitle-only evidence mode"
+        if subtitle_only
+        else ("Audio-only evidence mode" if audio_only else "")
+    )
     job = {
         "schema_version": "3.0",
         "created_at": created_at,
@@ -84,17 +105,26 @@ def main() -> int:
             "authentication": "browser_session_only",
             "cookie_reading": "forbidden",
             "evidence_mode": selected_evidence_mode,
-            "cloud_vision": "disabled" if audio_only else args.cloud_vision,
-            "cloud_upload_scope": "none" if audio_only else "selected_frames_only",
-            "note_illustrations": "none" if audio_only else "cropped_regions_only",
-            "visual_timestamp_source": "frames/frame_manifest.json" if not audio_only else "not_applicable",
-            "visual_verification": "not_applicable" if audio_only else "required",
-            "semantic_binding_audit": "not_applicable" if audio_only else "required",
-            "cleanup_source_media": "retain" if args.keep_media else "after_publish",
+            "media_download": "skipped" if subtitle_only else ("audio_only" if audio_only else "video"),
+            "cloud_vision": "disabled" if text_only else args.cloud_vision,
+            "cloud_upload_scope": "none" if text_only else "selected_frames_only",
+            "note_illustrations": "none" if text_only else "cropped_regions_only",
+            "visual_timestamp_source": "frames/frame_manifest.json" if not text_only else "not_applicable",
+            "visual_verification": "not_applicable" if text_only else "required",
+            "semantic_binding_audit": "not_applicable" if text_only else "required",
+            "cleanup_source_media": (
+                "not_applicable"
+                if subtitle_only
+                else ("retain" if args.keep_media else "after_publish")
+            ),
         },
     }
     if platform_name == "bilibili":
-        job["source"]["bvid"] = source_id
+        if BVID_RE.fullmatch(source_id):
+            job["source"]["bvid"] = source_id
+        part = extract_bilibili_part(canonical_url)
+        if part is not None:
+            job["source"]["part"] = part
     access = {
         "schema_version": "2.0",
         "status": "unknown",
@@ -127,24 +157,28 @@ def main() -> int:
             "terminology": {"status": "blocked", "detail": "Glossary not confirmed", "updated_at": created_at},
             "transcript": {"status": "pending", "detail": "", "updated_at": created_at},
             "keyframes": {
-                "status": "skipped" if audio_only else "pending",
-                "detail": "Audio-only evidence mode" if audio_only else "",
+                "status": "skipped" if text_only else "pending",
+                "detail": skip_detail,
                 "updated_at": created_at,
             },
             "visual_analysis": {
-                "status": "skipped" if audio_only else "pending",
-                "detail": "Audio-only evidence mode" if audio_only else "",
+                "status": "skipped" if text_only else "pending",
+                "detail": skip_detail,
                 "updated_at": created_at,
             },
             "illustrations": {
-                "status": "skipped" if audio_only else "pending",
-                "detail": "Audio-only evidence mode" if audio_only else "",
+                "status": "skipped" if text_only else "pending",
+                "detail": skip_detail,
                 "updated_at": created_at,
             },
             "evidence": {"status": "pending", "detail": "", "updated_at": created_at},
             "note": {"status": "pending", "detail": "", "updated_at": created_at},
             "publish": {"status": "pending", "detail": "", "updated_at": created_at},
-            "cleanup": {"status": "pending", "detail": "", "updated_at": created_at},
+            "cleanup": {
+                "status": "skipped" if subtitle_only else "pending",
+                "detail": "No source media downloaded" if subtitle_only else "",
+                "updated_at": created_at,
+            },
         },
     }
 

@@ -10,8 +10,10 @@ from typing import Any
 from common import (
     Cue,
     EVIDENCE_MODE_AUDIO_ONLY,
+    EVIDENCE_MODE_SUBTITLE_ONLY,
     evidence_mode,
     is_audio_only_job,
+    is_text_only_job,
     parse_srt,
     read_json,
     read_jsonl,
@@ -171,11 +173,19 @@ def write_audio_only_coverage(
     segments: list[dict[str, Any]],
     unresolved_terms: list[dict[str, Any]],
     asr_coverage: dict[str, Any] | None = None,
+    *,
+    mode: str = EVIDENCE_MODE_AUDIO_ONLY,
 ) -> None:
+    mode_label = "subtitle-only" if mode == EVIDENCE_MODE_SUBTITLE_ONLY else "audio-only"
+    phase_detail = (
+        "Subtitle-only evidence mode"
+        if mode == EVIDENCE_MODE_SUBTITLE_ONLY
+        else "Audio-only evidence mode"
+    )
     transcript_coverage, missing_cues = cue_coverage(cues, segments)
     coverage = {
         "schema_version": "1.2",
-        "evidence_mode": EVIDENCE_MODE_AUDIO_ONLY,
+        "evidence_mode": mode,
         "transcript_file": str(transcript_path.relative_to(job_dir)),
         "transcript_cues": len(cues),
         "covered_transcript_cues": len(cues) - len(missing_cues),
@@ -199,16 +209,19 @@ def write_audio_only_coverage(
         coverage["asr_coverage_ratio"] = asr_coverage.get("coverage_ratio")
         coverage["asr_gap_ranges"] = asr_coverage.get("gap_ranges", [])
         coverage["asr_failed_chunk_count"] = asr_coverage.get("failed_chunk_count", 0)
+        coverage["asr_silence_chunk_count"] = asr_coverage.get("silence_chunk_count", 0)
+        coverage["asr_silence_seconds"] = asr_coverage.get("silence_seconds", 0.0)
+        coverage["asr_silence_ranges"] = asr_coverage.get("silence_ranges", [])
     write_jsonl(job_dir / "evidence" / "segments.jsonl", segments)
     write_json(job_dir / "evidence" / "coverage.json", coverage)
     lines = [
         "# Evidence coverage",
         "",
-        "- Evidence mode: audio-only",
+        f"- Evidence mode: {mode_label}",
         f"- Transcript cues: {coverage['covered_transcript_cues']}/{coverage['transcript_cues']} ({transcript_coverage:.1%})",
         f"- Evidence segments: {coverage['evidence_segments']}",
-        "- Visual coverage: not applicable (audio-only evidence)",
-        "- Cropped illustrations: not applicable (audio-only evidence)",
+        f"- Visual coverage: not applicable ({mode_label} evidence)",
+        f"- Cropped illustrations: not applicable ({mode_label} evidence)",
         f"- Unresolved terminology candidates: {coverage['unresolved_term_candidates']}",
         "- Danmaku used: no",
     ]
@@ -216,11 +229,11 @@ def write_audio_only_coverage(
         lines.extend(["", "## Transcript cues still requiring review", "", ", ".join(map(str, missing_cues))])
     (job_dir / "evidence" / "coverage.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    update_pipeline_state(job_dir, "keyframes", "skipped", "Audio-only evidence mode")
-    update_pipeline_state(job_dir, "visual_analysis", "skipped", "Audio-only evidence mode")
-    update_pipeline_state(job_dir, "illustrations", "skipped", "Audio-only evidence mode")
+    update_pipeline_state(job_dir, "keyframes", "skipped", phase_detail)
+    update_pipeline_state(job_dir, "visual_analysis", "skipped", phase_detail)
+    update_pipeline_state(job_dir, "illustrations", "skipped", phase_detail)
     evidence_status = "complete" if not missing_cues and not unresolved_terms else "needs_review"
-    update_pipeline_state(job_dir, "evidence", evidence_status, f"{len(segments)} audio-only segments")
+    update_pipeline_state(job_dir, "evidence", evidence_status, f"{len(segments)} {mode_label} segments")
 
 
 def _ocr_keywords(visual_row: dict[str, Any] | None, limit: int = 12) -> list[str]:
@@ -309,7 +322,8 @@ def main() -> int:
 
     job_dir = args.job.expanduser().resolve()
     job = read_json(job_dir / "metadata" / "job.json")
-    audio_only = is_audio_only_job(job)
+    mode = evidence_mode(job)
+    text_only = is_text_only_job(job)
     transcript_path = find_transcript(job_dir)
     cues = parse_srt(transcript_path.read_text(encoding="utf-8-sig"))
     if not cues:
@@ -318,17 +332,19 @@ def main() -> int:
 
     corrections_path = job_dir / "transcript" / "term_corrections.jsonl"
     corrections = list(read_jsonl(corrections_path)) if corrections_path.exists() else []
-    unresolved_terms = [row for row in corrections if not row.get("applied")]
+    unresolved_terms = [
+        row for row in corrections if not row.get("applied") and not row.get("resolved")
+    ]
     asr_coverage_path = job_dir / "transcript" / "asr_coverage.json"
     asr_coverage = (
         read_json(asr_coverage_path)
         if transcript_path.name.startswith("asr_") and asr_coverage_path.exists()
         else {}
     )
-    if audio_only:
+    if text_only:
         segments = group_cues(cues, args.max_segment, args.max_gap)
         write_audio_only_coverage(
-            job_dir, transcript_path, cues, segments, unresolved_terms, asr_coverage
+            job_dir, transcript_path, cues, segments, unresolved_terms, asr_coverage, mode=mode
         )
         print(job_dir / "evidence" / "segments.jsonl")
         return 0
@@ -453,6 +469,9 @@ def main() -> int:
         coverage["asr_coverage_ratio"] = asr_coverage.get("coverage_ratio")
         coverage["asr_gap_ranges"] = asr_coverage.get("gap_ranges", [])
         coverage["asr_failed_chunk_count"] = asr_coverage.get("failed_chunk_count", 0)
+        coverage["asr_silence_chunk_count"] = asr_coverage.get("silence_chunk_count", 0)
+        coverage["asr_silence_seconds"] = asr_coverage.get("silence_seconds", 0.0)
+        coverage["asr_silence_ranges"] = asr_coverage.get("silence_ranges", [])
     write_jsonl(job_dir / "evidence" / "segments.jsonl", segments)
     write_json(job_dir / "evidence" / "coverage.json", coverage)
     lines = [

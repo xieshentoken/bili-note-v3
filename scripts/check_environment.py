@@ -58,6 +58,7 @@ def build_report(
         },
         "capabilities": capabilities,
         "browser_backends": browser_backends or [],
+        "ready_for_subtitle_only_pipeline": bool(tools["yt-dlp"]),
         "ready_for_subtitle_pipeline": media_ready,
         "ready_for_no_subtitle_pipeline": media_ready and asr_ready,
         "ready_for_full_pipeline": media_ready and asr_ready,
@@ -90,6 +91,10 @@ def main() -> int:
         print("Bili Note V3 environment (Bilibili + YouTube)")
         for name, path in tools.items():
             print(f"- {name}: {path or 'MISSING'}")
+        print(
+            "- subtitle-only fast mode (no media download): "
+            + ("READY" if report["ready_for_subtitle_only_pipeline"] else "PARTIAL")
+        )
         print(
             "- public video with platform subtitles: "
             + ("READY" if report["ready_for_subtitle_pipeline"] else "PARTIAL")

@@ -11,9 +11,14 @@ from typing import Any
 from common import (
     AUDIO_ONLY_DISCLOSURE,
     AUTHORIZED_ACCESS_STATES,
+    SUBTITLE_ONLY_DISCLOSURE,
     canonical_access_state,
+    evidence_mode,
     is_audio_only_job,
+    is_subtitle_only_job,
+    is_text_only_job,
     read_json,
+    read_jsonl,
     sha256_json,
     write_json,
 )
@@ -26,6 +31,7 @@ DANMAKU_RE = re.compile(r"danmaku|弹幕", re.I)
 COMMENT_OR_CHAT_RE = re.compile(r"comments?|live[_-]?chat|评论|直播聊天", re.I)
 OBSIDIAN_IMAGE_RE = re.compile(r"!\[\[[^\]]+\]\]")
 HTML_IMAGE_RE = re.compile(r"<img\b[^>]*>", re.I)
+GATE_TIERS = ("required", "disclosable")
 
 
 def secret_keys(value: Any, prefix: str = "") -> list[str]:
@@ -59,8 +65,110 @@ def asr_coverage_path(job_dir: Path) -> Path:
     return job_dir / "transcript" / "asr_coverage.json"
 
 
-def add_check(checks: list[dict[str, Any]], name: str, passed: bool, detail: str) -> None:
-    checks.append({"name": name, "passed": passed, "detail": detail})
+def add_check(
+    checks: list[dict[str, Any]],
+    name: str,
+    passed: bool,
+    detail: str,
+    *,
+    tier: str = "required",
+) -> None:
+    if tier not in GATE_TIERS:
+        raise ValueError(f"Unsupported gate tier: {tier}")
+    ok = bool(passed)
+    checks.append(
+        {
+            "name": name,
+            "tier": tier,
+            "passed": ok,
+            "raw_passed": ok,
+            "disclosed": False,
+            "status": "pass" if ok else "fail",
+            "detail": detail,
+        }
+    )
+
+
+def note_has_coverage_disclosure(note_text: str) -> bool:
+    lowered = note_text.casefold()
+    return (
+        "覆盖" in note_text
+        or "局限" in note_text
+        or "coverage" in lowered
+        or "limitation" in lowered
+    )
+
+
+def note_discloses_limitation(
+    check_name: str,
+    note_text: str,
+    context: dict[str, Any],
+) -> bool:
+    """Return True when the final note explicitly discloses a disclosable gap."""
+    if not note_text.strip() or not note_has_coverage_disclosure(note_text):
+        return False
+    lowered = note_text.casefold()
+    if check_name == "visual_coverage_complete":
+        missing_frames = [str(fid) for fid in context.get("missing_frame_ids", []) if fid]
+        if any(frame_id in note_text for frame_id in missing_frames):
+            return True
+        return any(
+            token in lowered
+            for token in (
+                "视觉覆盖",
+                "未覆盖帧",
+                "失败帧",
+                "未分析",
+                "部分画面",
+                "visual coverage",
+                "failed frame",
+                "unverified frame",
+                "missing frame",
+            )
+        )
+    if check_name == "terminology_resolved":
+        unresolved_ids = [str(tid) for tid in context.get("unresolved_term_ids", []) if tid]
+        if any(term_id in note_text for term_id in unresolved_ids):
+            return True
+        return any(
+            token in lowered
+            for token in (
+                "术语歧义",
+                "未解决术语",
+                "待核验术语",
+                "未解决",
+                "unresolved term",
+                "terminology ambiguity",
+            )
+        )
+    if check_name == "asr_coverage_audited":
+        has_asr = "asr" in lowered or "语音转写" in note_text or "转写" in note_text
+        has_gap = any(
+            token in lowered
+            for token in (
+                "缺口",
+                "失败",
+                "未覆盖",
+                "部分",
+                "gap",
+                "failed",
+                "partial",
+                "uncovered",
+            )
+        )
+        return has_asr and has_gap
+    if check_name == "illustration_crops_succeeded":
+        return any(
+            token in lowered
+            for token in (
+                "裁剪失败",
+                "插图失败",
+                "部分插图",
+                "failed crop",
+                "illustration failed",
+            )
+        )
+    return False
 
 
 def local_markdown_images(note_text: str) -> list[str]:
@@ -91,6 +199,16 @@ def main() -> int:
         choices=("preflight", "ready-for-asr", "ready-for-cloud", "ready-for-note", "final"),
         default="preflight",
     )
+    parser.add_argument(
+        "--allow-disclosed",
+        action="store_true",
+        help="Downgrade failing disclosable coverage/terminology checks to warnings at pre-final stages",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Require all disclosable checks to pass 100% even when limitations are disclosed in the final note",
+    )
     args = parser.parse_args()
 
     job_dir = args.job.expanduser().resolve()
@@ -105,7 +223,11 @@ def main() -> int:
     job = read_json(job_path)
     policies = job.get("policies", {})
     legacy_v2_job = str(job.get("schema_version") or "").startswith("2.")
+    mode = evidence_mode(job)
     audio_only = is_audio_only_job(job)
+    subtitle_only = is_subtitle_only_job(job)
+    text_only = is_text_only_job(job)
+    mode_prefix = "subtitle_only" if subtitle_only else "audio_only"
     add_check(
         checks,
         "danmaku_forbidden",
@@ -175,10 +297,9 @@ def main() -> int:
         context_path = job_dir / "terms" / "asr_context.json"
         add_check(checks, "asr_context_exists", context_path.exists(), str(context_path))
 
-        # Real acquired jobs have source metadata or registered source files;
-        # synthetic evidence-only tests and glossary preflight jobs do not.  A
-        # real job must prove declared-vs-local duration before any downstream
-        # transcript, frame, or note gate can pass.
+        # Real acquired media jobs have source metadata or registered source files;
+        # subtitle-only jobs intentionally skip media download unless a source file
+        # was explicitly acquired.
         source_metadata_path = job_dir / "metadata" / "source_metadata.json"
         source_coverage_path = job_dir / "metadata" / "source_coverage.json"
         media_manifest_path = job_dir / "metadata" / "media_manifest.json"
@@ -189,7 +310,9 @@ def main() -> int:
             if isinstance(item, dict)
         )
         source_gate_required = (
-            source_metadata_path.exists() or source_coverage_path.exists() or managed_source
+            (managed_source or source_coverage_path.exists())
+            if subtitle_only
+            else (source_metadata_path.exists() or source_coverage_path.exists() or managed_source)
         )
         if source_gate_required:
             source_coverage = (
@@ -215,14 +338,15 @@ def main() -> int:
                 and asr_coverage.get("failed_chunk_count") == 0
                 and not asr_coverage.get("gap_ranges"),
                 str(asr_coverage or coverage_path_asr),
+                tier="disclosable",
             )
 
     frame_manifest_path = job_dir / "frames" / "frame_manifest.json"
     if args.stage in {"ready-for-cloud", "ready-for-note", "final"}:
-        if audio_only:
+        if text_only:
             add_check(
                 checks,
-                "audio_only_skips_visual_pipeline",
+                f"{mode_prefix}_skips_visual_pipeline",
                 policies.get("cloud_vision") == "disabled"
                 and policies.get("cloud_upload_scope") == "none",
                 f"cloud_vision={policies.get('cloud_vision')}; scope={policies.get('cloud_upload_scope')}",
@@ -230,7 +354,7 @@ def main() -> int:
             visual_artifacts = visual_artifact_paths(job_dir)
             add_check(
                 checks,
-                "audio_only_has_no_visual_artifacts",
+                f"{mode_prefix}_has_no_visual_artifacts",
                 not visual_artifacts,
                 ", ".join(visual_artifacts),
             )
@@ -253,21 +377,32 @@ def main() -> int:
             )
 
     coverage_path = job_dir / "evidence" / "coverage.json"
+    disclosure_context: dict[str, Any] = {"missing_frame_ids": [], "unresolved_term_ids": []}
     if args.stage in {"ready-for-note", "final"}:
         coverage = read_json(coverage_path) if coverage_path.exists() else {}
+        disclosure_context["missing_frame_ids"] = list(coverage.get("missing_frame_ids") or [])
+        corrections_path = job_dir / "transcript" / "term_corrections.jsonl"
+        if corrections_path.exists():
+            disclosure_context["unresolved_term_ids"] = [
+                str(row.get("id") or "")
+                for row in read_jsonl(corrections_path)
+                if not row.get("applied") and not row.get("resolved")
+            ]
         add_check(checks, "evidence_coverage_exists", coverage_path.exists(), str(coverage_path))
-        if not audio_only:
+        if not text_only:
             add_check(
                 checks,
                 "visual_coverage_complete",
                 coverage.get("visual_coverage_ratio") == 1.0,
                 str(coverage.get("visual_coverage_ratio")),
+                tier="disclosable",
             )
         add_check(
             checks,
             "terminology_resolved",
             coverage.get("unresolved_term_candidates") == 0,
             str(coverage.get("unresolved_term_candidates")),
+            tier="disclosable",
         )
         add_check(
             checks,
@@ -282,11 +417,11 @@ def main() -> int:
             and (coverage.get("live_chat_used") is False or legacy_v2_job),
             f"comments={coverage.get('comments_used')}; live_chat={coverage.get('live_chat_used')}",
         )
-        if audio_only:
+        if text_only:
             add_check(
                 checks,
-                "audio_only_evidence_mode",
-                coverage.get("evidence_mode") == "audio_only",
+                f"{mode_prefix}_evidence_mode",
+                coverage.get("evidence_mode") == mode,
                 str(coverage.get("evidence_mode")),
             )
             add_check(
@@ -297,13 +432,13 @@ def main() -> int:
             )
             add_check(
                 checks,
-                "audio_only_has_no_selected_frames",
+                f"{mode_prefix}_has_no_selected_frames",
                 coverage.get("selected_frames") == 0,
                 str(coverage.get("selected_frames")),
             )
             add_check(
                 checks,
-                "audio_only_has_no_illustrations",
+                f"{mode_prefix}_has_no_illustrations",
                 coverage.get("illustrations_created") == 0,
                 str(coverage.get("illustrations_created")),
             )
@@ -325,8 +460,9 @@ def main() -> int:
                 "illustration_crops_succeeded",
                 illustration_manifest.get("failed_count") == 0,
                 str(illustration_manifest.get("failed_count")),
+                tier="disclosable",
             )
-        if not audio_only:
+        if not text_only:
             visual_report = build_visual_audit(
                 job_dir,
                 require_illustrations=policies.get("note_illustrations")
@@ -348,6 +484,7 @@ def main() -> int:
                 or "timestamps, provenance, and bindings passed",
             )
 
+    note_text = ""
     if args.stage == "final":
         note_path = job_dir / "note" / "note.md"
         note_text = note_path.read_text(encoding="utf-8") if note_path.exists() else ""
@@ -371,6 +508,19 @@ def main() -> int:
             add_check(
                 checks,
                 "audio_only_note_has_no_image_embeds",
+                not all_image_embeds,
+                ", ".join(all_image_embeds) or "No image embeds",
+            )
+        elif subtitle_only:
+            add_check(
+                checks,
+                "subtitle_only_note_disclosure",
+                SUBTITLE_ONLY_DISCLOSURE in note_text,
+                SUBTITLE_ONLY_DISCLOSURE,
+            )
+            add_check(
+                checks,
+                "subtitle_only_note_has_no_image_embeds",
                 not all_image_embeds,
                 ", ".join(all_image_embeds) or "No image embeds",
             )
@@ -409,16 +559,57 @@ def main() -> int:
         add_check(
             checks,
             "note_has_coverage_section",
-            "覆盖" in note_text or "coverage" in note_text.casefold(),
+            note_has_coverage_disclosure(note_text),
             "coverage disclosure",
         )
 
+    # Apply gate tiers: required checks are non-negotiable; disclosable checks
+    # may pass as disclosed warnings at final stage when explicitly documented
+    # in the note (or as pre-final warnings when --allow-disclosed is passed).
+    for check in checks:
+        if check["passed"] or check["tier"] != "disclosable":
+            continue
+        if args.stage == "final" and not args.strict:
+            if note_discloses_limitation(check["name"], note_text, disclosure_context):
+                check["passed"] = True
+                check["disclosed"] = True
+                check["status"] = "disclosed"
+                check["detail"] = f"{check['detail']} (disclosed in note)"
+            else:
+                check["detail"] = (
+                    f"{check['detail']} (repair or disclose explicitly in note coverage/limitations)"
+                )
+        elif args.stage != "final" and args.allow_disclosed and not args.strict:
+            check["passed"] = True
+            check["status"] = "warn"
+            check["detail"] = (
+                f"{check['detail']} (warning: repair or disclose explicitly in final note)"
+            )
+
     passed = all(check["passed"] for check in checks)
-    report = {"stage": args.stage, "passed": passed, "checks": checks}
+    required_passed = all(check["passed"] for check in checks if check["tier"] == "required")
+    disclosed_limitations = [check["name"] for check in checks if check["status"] == "disclosed"]
+    warnings = [check["name"] for check in checks if check["status"] in {"warn", "disclosed"}]
+    report = {
+        "stage": args.stage,
+        "passed": passed,
+        "required_passed": required_passed,
+        "disclosed_limitations": disclosed_limitations,
+        "warnings": warnings,
+        "checks": checks,
+    }
     write_json(job_dir / "metadata" / f"audit_{args.stage}.json", report)
     print(f"{args.stage}: {'PASS' if passed else 'FAIL'}")
     for check in checks:
-        print(f"- {'PASS' if check['passed'] else 'FAIL'} {check['name']}: {check['detail']}")
+        if check["status"] == "disclosed":
+            label = "WARN (disclosed)"
+        elif check["status"] == "warn":
+            label = "WARN"
+        elif check["passed"]:
+            label = "PASS"
+        else:
+            label = "FAIL"
+        print(f"- {label} {check['name']}: {check['detail']}")
     return 0 if passed else 1
 
 

@@ -17,7 +17,8 @@ from typing import Any
 from common import (
     AUTHORIZED_ACCESS_STATES,
     canonical_access_state,
-    is_audio_only_job,
+    is_subtitle_only_job,
+    is_text_only_job,
     job_source_identity,
     read_json,
 )
@@ -108,11 +109,21 @@ def inspect_job(job_dir: Path) -> dict[str, Any]:
     source_state = str(access.get("source_state") or "not_acquired")
     handoff_state = str(access.get("handoff_state") or "not_required")
     final_audit_passed = final_audit.get("passed") is True
-    audio_only = is_audio_only_job(job) if job else False
-    visual_audit_passed = audio_only or visual_audit.get("passed") is True
+    text_only = is_text_only_job(job) if job else False
+    subtitle_only = is_subtitle_only_job(job) if job else False
+    visual_audit_passed = text_only or visual_audit.get("passed") is True
     source_evidence_present = source_media_present(job_dir, manifest)
-    coverage_complete = coverage.get("complete") is True
-    coverage_state = str(coverage.get("state") or "missing")
+    subtitle_ready = (job_dir / "transcript" / "subtitle_normalized.srt").exists()
+    coverage_complete = (
+        (coverage.get("complete") is True)
+        if (source_evidence_present or not subtitle_only)
+        else (subtitle_ready and access_state in AUTHORIZED_ACCESS_STATES)
+    )
+    coverage_state = (
+        "subtitle_only"
+        if (subtitle_only and not source_evidence_present and coverage_complete)
+        else str(coverage.get("state") or "missing")
+    )
     authenticated_handoff_ready = (
         access_state == "public_verified"
         or (

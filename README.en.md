@@ -8,7 +8,7 @@ Bili Note V3 is a Codex Skill that keeps the `$bili-note-v2` invocation name for
 
 ## Features
 
-- Supports a single Bilibili or YouTube video: prefers a human subtitle, falls back to one platform auto-caption, and finally to local Qwen3-ASR.
+- Supports a single Bilibili or YouTube video: prefers a human subtitle, falls back only to an original-language platform auto-caption (rejecting machine-translated tracks, preferring YouTube `json3`, and cleaning VTT/SRT inline tags and roll-up duplicates), and finally falls back to local Qwen3-ASR (with VAD/silence-based chunking, default `Qwen3-ForcedAligner` word/sentence timestamps, and explicit silence vs failure accounting).
 - Confirms domain terminology before ASR to reduce misrecognition of abbreviations, project names, and mixed Chinese/English terms.
 - Full rich-media mode: dynamic keyframes, cloud visual analysis, tightly cropped charts/tables/diagrams.
 - Three visual-scan profiles — `quick`, `balanced`, `deep` — plus focused time windows and transcript-prompted targeted frame additions.
@@ -24,16 +24,17 @@ Bili Note V3 is a Codex Skill that keeps the `$bili-note-v2` invocation name for
 - After the publication audit passes, registered temporary video/audio can be safely deleted.
 - Never extracts danmaku, comments, or YouTube Live Chat; interactive content is not treated as video evidence.
 
-## Two Modes
+## Three Modes
 
 | Mode | Best for | Local download | Cloud processing | Note output |
 | --- | --- | --- | --- | --- |
-| `full` (default) | Courses, demos, slides, screen recordings, data-heavy videos | Video/audio, subtitles or ASR | Selected keyframes only | Rich notes; only tightly cropped valid visual evidence is embedded |
+| `full` (default) | Courses, demos, slides, screen recordings, data-heavy videos | Video/audio (capped at 1080p by default via `-S res:1080`), subtitles or ASR | Selected keyframes only | Rich notes; only tightly cropped valid visual evidence is embedded |
 | `audio-only` | Interviews, podcasts, chats, or videos where visuals are irrelevant | Strictly audio only, subtitles or ASR | No frames uploaded | Plain-text note declaring "audio-first transcript, visuals not verified" |
+| `subtitle-only` | Fast text-only notes when usable platform subtitles exist | Metadata and subtitles only; skips media download | No frames uploaded | Plain-text note declaring "subtitle-only fast summary, media not downloaded and visuals not verified" |
 
 ## Requirements
 
-- Python 3.10 or later.
+- Python 3.9 or later.
 - `yt-dlp`.
 - YouTube requires Deno or a supported Node.js runtime for JavaScript challenges.
 - `ffmpeg` and `ffprobe`.

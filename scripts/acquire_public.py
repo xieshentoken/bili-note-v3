@@ -10,11 +10,14 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from common import (
     AUTHORIZED_ACCESS_STATES,
+    bilibili_source_id_matches,
     canonical_access_state,
     is_audio_only_job,
+    is_subtitle_only_job,
     job_source_identity,
     read_json,
     register_managed_file,
@@ -23,6 +26,9 @@ from common import (
     update_pipeline_state,
     write_json,
 )
+
+
+DEFAULT_MAX_VIDEO_HEIGHT = 1080
 
 
 def yt_dlp() -> str:
@@ -47,6 +53,13 @@ def public_yt_dlp_args() -> list[str]:
 def source_download_format(audio_only: bool) -> str:
     """Select a source format without allowing audio-only jobs to fetch video."""
     return "ba" if audio_only else "bv*+ba/b"
+
+
+def video_format_sort_args(max_height: int | None = DEFAULT_MAX_VIDEO_HEIGHT) -> list[str]:
+    """Cap default video resolution (e.g. 1080p) to avoid unnecessary 4K downloads."""
+    if max_height is None or max_height <= 0:
+        return []
+    return ["-S", f"res:{max_height}"]
 
 
 def run(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -134,20 +147,60 @@ def record_source_coverage(job_dir: Path, media: Path) -> dict[str, Any]:
     return report
 
 
+def _is_forbidden_subtitle_language(language: str) -> bool:
+    lowered = language.casefold()
+    return any(forbidden in lowered for forbidden in ("danmaku", "live_chat", "comment"))
+
+
+def _is_translated_caption_formats(formats: Any) -> bool:
+    """Detect YouTube auto-translated caption entries without persisting URLs."""
+    if not isinstance(formats, list) or not formats:
+        return False
+    dict_items = [item for item in formats if isinstance(item, dict)]
+    if not dict_items:
+        return False
+    translated_flags: list[bool] = []
+    for item in dict_items:
+        url = str(item.get("url") or "")
+        name = str(item.get("name") or "").casefold()
+        has_tlang = bool(parse_qs(urlparse(url).query).get("tlang")) if url else False
+        has_translated_label = "auto-translated" in name or "translated" in name
+        translated_flags.append(has_tlang or has_translated_label)
+    return all(translated_flags)
+
+
 def usable_subtitle_languages(payload: dict[str, Any], key: str) -> list[str]:
     return sorted(
         language
         for language in (payload.get(key) or {})
-        if not any(
-            forbidden in language.casefold()
-            for forbidden in ("danmaku", "live_chat", "comment")
-        )
+        if not _is_forbidden_subtitle_language(str(language))
     )
+
+
+def partition_automatic_captions(payload: dict[str, Any]) -> tuple[list[str], list[str], bool]:
+    """Split automatic captions into original vs machine-translated language tags."""
+    raw = payload.get("automatic_captions") or {}
+    if not isinstance(raw, dict):
+        return [], [], False
+    original: list[str] = []
+    translated: list[str] = []
+    inspected_formats = False
+    for language, formats in raw.items():
+        tag = str(language)
+        if _is_forbidden_subtitle_language(tag):
+            continue
+        if isinstance(formats, list) and any(isinstance(item, dict) for item in formats):
+            inspected_formats = True
+        if _is_translated_caption_formats(formats):
+            translated.append(tag)
+        else:
+            original.append(tag)
+    return sorted(original), sorted(translated), inspected_formats
 
 
 def sanitized_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     human_languages = usable_subtitle_languages(payload, "subtitles")
-    automatic_languages = usable_subtitle_languages(payload, "automatic_captions")
+    automatic_languages, translated_automatic, inspected_auto = partition_automatic_captions(payload)
     return {
         "id": payload.get("id"),
         "title": payload.get("title"),
@@ -167,6 +220,8 @@ def sanitized_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "playlist_count": payload.get("playlist_count"),
         "human_subtitle_languages": human_languages,
         "automatic_caption_languages": automatic_languages,
+        "original_automatic_caption_languages": automatic_languages if inspected_auto else [],
+        "translated_automatic_caption_languages": translated_automatic,
         "subtitle_languages": sorted(set(human_languages) | set(automatic_languages)),
         "authentication_secrets_stored": False,
         "danmaku_stored": False,
@@ -188,8 +243,18 @@ def acquire_metadata(job_dir: Path, url: str) -> dict[str, Any]:
     payload = json.loads(completed.stdout)
     metadata = sanitized_metadata(payload)
     job = read_json(job_dir / "metadata" / "job.json")
-    _, expected_id = job_source_identity(job)
-    if str(metadata.get("id") or "") != expected_id:
+    platform_name, expected_id = job_source_identity(job)
+    actual_id = str(metadata.get("id") or "")
+    if platform_name == "bilibili":
+        id_ok = bilibili_source_id_matches(
+            expected_id,
+            actual_id,
+            source_url=url,
+            payload_aid=payload.get("aid"),
+        )
+    else:
+        id_ok = actual_id == expected_id
+    if not id_ok:
         raise RuntimeError(
             f"yt-dlp returned source id {metadata.get('id')!r}; expected {expected_id!r}"
         )
@@ -203,10 +268,36 @@ def language_matches(tag: str, language: str) -> bool:
     return left == right or left.startswith(right + "-")
 
 
-def first_language(languages: list[str], preferences: list[str]) -> str | None:
+def _is_orig_caption_tag(tag: str) -> bool:
+    return tag.casefold().replace("_", "-").endswith("-orig")
+
+
+def _caption_base_language(tag: str) -> str:
+    normalized = tag.strip().replace("_", "-")
+    lowered = normalized.casefold()
+    if lowered.endswith("-orig"):
+        normalized = normalized[:-5]
+        lowered = normalized.casefold()
+    if lowered.startswith("ai-"):
+        normalized = normalized[3:]
+    return normalized
+
+
+def first_language(
+    languages: list[str], preferences: list[str], *, strip_caption_affixes: bool = False
+) -> str | None:
     for preference in preferences:
+        if not preference:
+            continue
         match = next(
-            (language for language in languages if language_matches(language, preference)),
+            (
+                language
+                for language in languages
+                if language_matches(
+                    _caption_base_language(language) if strip_caption_affixes else language,
+                    preference,
+                )
+            ),
             None,
         )
         if match:
@@ -214,28 +305,84 @@ def first_language(languages: list[str], preferences: list[str]) -> str | None:
     return None
 
 
+def subtitle_download_format(platform_name: str) -> str:
+    """Prefer YouTube json3 timed-text to avoid VTT roll-up duplication and tags."""
+    if platform_name == "youtube":
+        return "json3/vtt/srt/best"
+    return "srt/vtt/best"
+
+
 def select_subtitle_track(
     metadata: dict[str, Any], preferred_languages: list[str] | None = None
 ) -> dict[str, str] | None:
-    human = [str(value) for value in metadata.get("human_subtitle_languages", [])]
-    automatic = [str(value) for value in metadata.get("automatic_caption_languages", [])]
-    source_language = str(metadata.get("language") or "").strip()
-    preferred = preferred_languages or ["zh-Hans", "zh-Hant", "zh", "en"]
+    """Select one human subtitle or an original-language automatic caption.
 
-    language = first_language(human, [source_language] if source_language else [])
-    language = language or first_language(human, preferred)
+    Machine-translated automatic caption tracks are explicitly rejected so the
+    pipeline falls back to local ASR instead of grounding notes on translated ASR.
+    """
+    human = [str(value) for value in metadata.get("human_subtitle_languages", [])]
+    translated_auto = {
+        str(value).casefold()
+        for value in metadata.get("translated_automatic_caption_languages", [])
+    }
+    automatic = [
+        str(value)
+        for value in metadata.get("automatic_caption_languages", [])
+        if str(value).casefold() not in translated_auto
+    ]
+    verified_original_auto = [
+        str(value)
+        for value in metadata.get("original_automatic_caption_languages", [])
+        if str(value).casefold() not in translated_auto
+    ]
+    source_language = str(metadata.get("language") or "").strip()
+    default_preferred = ["zh-Hans", "zh-Hant", "zh", "en"]
+    preferred = preferred_languages or default_preferred
+
+    if preferred_languages:
+        language = first_language(human, preferred_languages)
+        language = language or first_language(human, [source_language] if source_language else [])
+    else:
+        language = first_language(human, [source_language] if source_language else [])
+        language = language or first_language(human, default_preferred)
     language = language or (human[0] if human else None)
     if language:
         return {"kind": "human", "language": language}
 
-    automatic_source_preferences = (
-        [f"{source_language}-orig", source_language] if source_language else []
-    )
-    language = first_language(automatic, automatic_source_preferences)
-    language = language or first_language(automatic, preferred)
-    language = language or (automatic[0] if automatic else None)
-    if language:
+    # For automatic captions, strictly accept only original-language tracks:
+    # 1. Any explicit *-orig track (YouTube's canonical original ASR tag).
+    orig_tracks = [tag for tag in automatic if _is_orig_caption_tag(tag)]
+    if orig_tracks:
+        language = first_language(
+            orig_tracks,
+            [source_language] if source_language else [],
+            strip_caption_affixes=True,
+        )
+        language = language or first_language(orig_tracks, preferred, strip_caption_affixes=True)
+        language = language or orig_tracks[0]
         return {"kind": "automatic", "language": language}
+
+    # 2. If no *-orig tag exists but platform metadata declares the source language,
+    #    accept only an automatic track matching that original language.
+    if source_language:
+        language = first_language(
+            automatic, [source_language], strip_caption_affixes=True
+        )
+        if language:
+            return {"kind": "automatic", "language": language}
+        return None
+
+    # 3. If metadata came from sanitized yt-dlp payload inspection confirming no
+    #    translated (tlang=) tracks remain, accept only those verified originals.
+    if verified_original_auto:
+        language = first_language(
+            verified_original_auto, preferred, strip_caption_affixes=True
+        )
+        language = language or verified_original_auto[0]
+        return {"kind": "automatic", "language": language}
+
+    # Otherwise refuse to guess among unverified automatic captions that may be
+    # machine translations; fall back to local ASR instead.
     return None
 
 
@@ -255,7 +402,12 @@ def acquire_subtitles(
     metadata_path = job_dir / "metadata" / "source_metadata.json"
     if not metadata_path.exists():
         raise RuntimeError("Acquire metadata before selecting a subtitle track")
-    selection = select_subtitle_track(read_json(metadata_path), preferred_languages)
+    metadata = read_json(metadata_path)
+    job_path = job_dir / "metadata" / "job.json"
+    platform_name = "bilibili"
+    if job_path.exists():
+        platform_name, _ = job_source_identity(read_json(job_path), metadata)
+    selection = select_subtitle_track(metadata, preferred_languages)
     selection_path = job_dir / "transcript" / "subtitle_selection.json"
     if selection is None:
         result = {
@@ -263,11 +415,16 @@ def acquire_subtitles(
             "status": "absent",
             "kind": None,
             "language": None,
+            "format": None,
+            "rejected_translated_languages": metadata.get(
+                "translated_automatic_caption_languages", []
+            ),
             "files": [],
         }
         write_json(selection_path, result)
         return result
 
+    sub_format = subtitle_download_format(platform_name)
     subtitle_flags = (
         ["--write-subs", "--no-write-auto-subs"]
         if selection["kind"] == "human"
@@ -281,7 +438,7 @@ def acquire_subtitles(
             "--sub-langs",
             re.escape(selection["language"]),
             "--sub-format",
-            "srt/best",
+            sub_format,
             "--paths",
             str(output_dir),
             "--output",
@@ -300,13 +457,16 @@ def acquire_subtitles(
         "status": "downloaded" if files else "missing_after_download",
         "kind": selection["kind"],
         "language": selection["language"],
+        "format": sub_format,
         "files": files,
     }
     write_json(selection_path, result)
     return result
 
 
-def acquire_media(job_dir: Path, url: str) -> dict[str, Any]:
+def acquire_media(
+    job_dir: Path, url: str, *, max_height: int | None = DEFAULT_MAX_VIDEO_HEIGHT
+) -> dict[str, Any]:
     output_dir = job_dir / "source"
     output_dir.mkdir(parents=True, exist_ok=True)
     run(
@@ -315,6 +475,7 @@ def acquire_media(job_dir: Path, url: str) -> dict[str, Any]:
             "--no-write-subs",
             "--format",
             source_download_format(False),
+            *video_format_sort_args(max_height),
             "--merge-output-format",
             "mp4",
             "--paths",
@@ -379,6 +540,12 @@ def main() -> int:
         default=[],
         help="Preferred subtitle language; repeat for priority order",
     )
+    parser.add_argument(
+        "--max-height",
+        type=int,
+        default=DEFAULT_MAX_VIDEO_HEIGHT,
+        help="Preferred maximum video height in pixels (default: 1080; 0 disables resolution cap)",
+    )
     args = parser.parse_args()
 
     job_dir = args.job.expanduser().resolve()
@@ -390,6 +557,11 @@ def main() -> int:
     job = read_json(job_dir / "metadata" / "job.json")
     url = job["source"]["url"]
     audio_only = is_audio_only_job(job)
+    subtitle_only = is_subtitle_only_job(job)
+    if subtitle_only and args.mode in {"media", "audio"}:
+        parser.error(
+            "Subtitle-only jobs skip media download; use --mode metadata, subtitles, or all"
+        )
     if args.mode == "media" and audio_only:
         parser.error("Audio-only jobs must acquire audio, not video media")
     if args.mode == "audio" and not audio_only:
@@ -402,19 +574,33 @@ def main() -> int:
         metadata = read_json(job_dir / "metadata" / "source_metadata.json")
     if metadata is not None and youtube_live_is_unsupported(job, metadata):
         parser.error("Active, upcoming, or still-processing YouTube live streams are not supported")
+    subtitle_result: dict[str, Any] | None = None
     if args.mode in {"subtitles", "all"}:
-        acquire_subtitles(job_dir, url, args.subtitle_language or None)
+        subtitle_result = acquire_subtitles(job_dir, url, args.subtitle_language or None)
+    if subtitle_only and args.mode in {"subtitles", "all"}:
+        if subtitle_result is None or subtitle_result.get("status") != "downloaded":
+            parser.error(
+                "No usable platform subtitle track was downloaded; subtitle-only mode requires "
+                "platform subtitles (use audio-only or full mode to run local ASR)."
+            )
+        update_access_record(
+            job_dir,
+            access_state="public_verified",
+            source_state="complete",
+            handoff_state="not_required",
+        )
     coverage: dict[str, Any] | None = None
-    if args.mode == "media" or (args.mode == "all" and not audio_only):
-        coverage = acquire_media(job_dir, url)
-    if args.mode == "audio" or (args.mode == "all" and audio_only):
-        coverage = acquire_audio(job_dir, url)
+    if not subtitle_only:
+        if args.mode == "media" or (args.mode == "all" and not audio_only):
+            coverage = acquire_media(job_dir, url, max_height=args.max_height)
+        if args.mode == "audio" or (args.mode == "all" and audio_only):
+            coverage = acquire_audio(job_dir, url)
     if coverage is not None and not coverage.get("complete"):
         parser.error(
             "Source media is incomplete; continue through the authenticated browser handoff "
             "instead of processing the preview."
         )
-    source_kind = "audio" if audio_only else "video"
+    source_kind = "subtitle_only" if subtitle_only else ("audio" if audio_only else "video")
     update_pipeline_state(
         job_dir,
         "access",

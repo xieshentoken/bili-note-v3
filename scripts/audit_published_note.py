@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from common import is_audio_only_job, read_json, sha256_file, utc_now, write_json
+from common import is_subtitle_only_job, is_text_only_job, read_json, sha256_file, utc_now, write_json
 
 
 def add_check(checks: list[dict[str, Any]], name: str, passed: bool, detail: str) -> None:
@@ -62,10 +62,15 @@ def audit_published(job_dir: Path) -> dict[str, Any]:
     add_check(checks, "published_asset_hashes", not changed_assets, ", ".join(changed_assets))
     add_check(checks, "published_embeds_resolve", not missing_embeds, ", ".join(missing_embeds))
     job = read_json(job_dir / "metadata" / "job.json")
-    if is_audio_only_job(job):
+    if is_text_only_job(job):
+        check_name = (
+            "subtitle_only_has_no_published_assets"
+            if is_subtitle_only_job(job)
+            else "audio_only_has_no_published_assets"
+        )
         add_check(
             checks,
-            "audio_only_has_no_published_assets",
+            check_name,
             not assets,
             str(len(assets)),
         )

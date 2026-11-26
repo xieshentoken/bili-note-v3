@@ -16,10 +16,11 @@ job/
 ├── metadata/media_manifest.json
 ├── terms/
 │   ├── glossary.json
+│   ├── term_resolutions.json (when candidates are manually resolved)
 │   ├── asr_context.json
 │   └── term_review.md
 ├── transcript/
-│   ├── asr_raw.srt or subtitle_raw.srt
+│   ├── asr_raw.srt or subtitle_raw.{json3,vtt,srt}
 │   ├── asr_normalized.srt or subtitle_normalized.srt
 │   ├── asr_coverage.json
 │   └── term_corrections.jsonl
@@ -67,7 +68,7 @@ the `note_anchor` text in the prose. The visual-evidence audit enforces all thre
 
 `frames/frame_manifest.json` schema 1.1 records the scan profile, focus scope, candidate and deduplication counts, maximum temporal gap, scan runs, and the source of each selected frame (`interval`, `scene`, `iframe`, or pinned `cue`). A focused rerun with `--append` keeps existing frame IDs and adds a new run record.
 
-When local ASR is used, `transcript/asr_coverage.json` records the audio duration, merged covered ranges, uncovered time ranges, per-chunk status, and the audio hash used by the cache. A failed or empty chunk is not silently treated as complete evidence.
+When local ASR is used, `transcript/asr_coverage.json` records the audio duration, merged covered ranges, speech and silence durations, verified `silence`/`no_speech` ranges, uncovered/failed time ranges (`gap_ranges`), per-chunk status (`complete`, `silence`, `no_speech`, or `failed`), and the audio hash used by the cache. Verified silence/no-speech spans are distinguished from genuine ASR failures; any failed chunk or uncovered gap keeps the job in `needs_review`.
 
 ## Reproducibility Rules
 
@@ -124,3 +125,15 @@ transcript, evidence, publication, and cleanup records, but deliberately skip vi
 - The final note must contain `音频优先整理，未核验画面内容` and must not embed an image.
 - The publisher may emit an empty asset list. It still verifies the note hash and can safely
   delete registered `source_audio` and `derived_audio` files after both audits pass.
+
+## Subtitle-Only Variation
+
+Jobs initialized with `--evidence-mode subtitle-only` follow the same text-only boundary as
+`audio-only` while skipping source media download altogether:
+
+- `metadata/job.json` records `policies.evidence_mode = "subtitle_only"`, `media_download = "skipped"`,
+  disables cloud vision, and sets `note_illustrations` to `none`.
+- `acquire_public.py --mode all` fetches only sanitized metadata and one usable platform subtitle
+  track; `--mode media` and `--mode audio` are rejected.
+- `frames/`, `visual/`, `illustrations/`, and `source/` remain empty.
+- The final note must contain `字幕快速整理，未下载媒体且未核验画面内容` and must not embed an image.

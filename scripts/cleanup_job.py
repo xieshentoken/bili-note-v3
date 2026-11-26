@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from common import is_audio_only_job, read_json, update_pipeline_state, utc_now, write_json
+from common import is_text_only_job, read_json, update_pipeline_state, utc_now, write_json
 
 
 CLEANUP_KINDS = {"source_video", "source_audio", "derived_audio"}
@@ -43,7 +43,7 @@ def cleanup_managed_media(
         raise ValueError("Media cleanup requires passing final-note and published-note audits")
 
     job = read_json(job_dir / "metadata" / "job.json")
-    if not is_audio_only_job(job):
+    if not is_text_only_job(job):
         visual_audit_path = job_dir / "metadata" / "audit_visual.json"
         if not visual_audit_path.exists():
             raise ValueError("Media cleanup requires a passing visual-evidence semantic audit")
